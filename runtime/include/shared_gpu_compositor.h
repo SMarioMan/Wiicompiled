@@ -22,7 +22,7 @@ constexpr uint32_t kMaxSlots = 128;
 constexpr uint32_t kCtrlMagic = 0x4D4B4743u; // 'MKGC'
 constexpr uint32_t kCtrlVersion = 1;
 constexpr uint32_t kSlotMagic = 0x4D4B4753u; // 'MKGS'
-constexpr uint32_t kSlotRingBytes = 4u * 1024u * 1024u; // 4 MiB power-of-2 per-slot SPSC ring
+constexpr uint32_t kSlotRingBytes = 8u * 1024u * 1024u; // 8 MiB power-of-2 per-slot SPSC ring
 constexpr uint32_t kSlotRingMask = kSlotRingBytes - 1u;
 constexpr uint32_t kInputRingCapacity = 128;
 
@@ -375,28 +375,27 @@ inline void FlushClientFrame() noexcept {
             static uint32_t s_frameSeq = 0;
             const uint32_t alignedFifo = (fifoSize + 7u) & ~7u;
             const uint32_t totalPacket = static_cast<uint32_t>(sizeof(FrameHeader)) + alignedFifo;
-            const uint64_t writePos = slot->writeHead.load(std::memory_order_relaxed);
-            const uint64_t readPos = slot->readTail.load(std::memory_order_acquire);
-            const uint64_t used = writePos - readPos;
-            const uint64_t freeBytes = (used < kSlotRingBytes) ? (kSlotRingBytes - used) : 0;
-            const uint64_t inFlight =
-                slot->framesSubmitted.load(std::memory_order_relaxed) -
-                slot->framesRendered.load(std::memory_order_acquire);
-            if (totalPacket <= kSlotRingBytes && freeBytes >= totalPacket && inFlight < 3u) {
-                FrameHeader hdr{};
-                hdr.magic = kFrameHeaderMagic;
-                hdr.fifoBytes = fifoSize;
-                hdr.flags = kFrameFlagHasCopyDisp;
-                hdr.frameSeq = ++s_frameSeq;
-                uint64_t pos = writePos;
-                WriteRingBytes(slot, pos, &hdr, sizeof(hdr));
-                WriteRingBytes(slot, pos, fifoData, fifoSize);
-                if (alignedFifo > fifoSize) {
-                    const uint8_t pad[8]{};
-                    WriteRingBytes(slot, pos, pad, alignedFifo - fifoSize);
+            if (totalPacket <= kSlotRingBytes) {
+                const uint64_t writePos = slot->writeHead.load(std::memory_order_relaxed);
+                const uint64_t readPos = slot->readTail.load(std::memory_order_acquire);
+                const uint64_t used = writePos - readPos;
+                const uint64_t freeBytes = (used < kSlotRingBytes) ? (kSlotRingBytes - used) : 0;
+                if (freeBytes >= totalPacket) {
+                    FrameHeader hdr{};
+                    hdr.magic = kFrameHeaderMagic;
+                    hdr.fifoBytes = fifoSize;
+                    hdr.flags = kFrameFlagHasCopyDisp;
+                    hdr.frameSeq = ++s_frameSeq;
+                    uint64_t pos = writePos;
+                    WriteRingBytes(slot, pos, &hdr, sizeof(hdr));
+                    WriteRingBytes(slot, pos, fifoData, fifoSize);
+                    if (alignedFifo > fifoSize) {
+                        const uint8_t pad[8]{};
+                        WriteRingBytes(slot, pos, pad, alignedFifo - fifoSize);
+                    }
+                    slot->writeHead.store(pos, std::memory_order_release);
+                    slot->framesSubmitted.fetch_add(1, std::memory_order_release);
                 }
-                slot->writeHead.store(pos, std::memory_order_release);
-                slot->framesSubmitted.fetch_add(1, std::memory_order_release);
             }
             slot->lastHeartbeatMs.store(NowMs(), std::memory_order_release);
         }

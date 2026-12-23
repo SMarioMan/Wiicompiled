@@ -351,6 +351,10 @@ int RunMain(int argc, char** argv) {
     bool running = true;
     uint64_t presentedFrames = 0;
     uint64_t totalSlotsRendered = 0;
+    uint64_t totalStateReplayed = 0;
+    double sumDrainMs = 0.0;
+    double sumRenderMs = 0.0;
+    double sumPresentMs = 0.0;
     uint32_t nextSlotCursor = 0;
     auto lastTitleUpdate = std::chrono::steady_clock::now();
     uint64_t framesSinceTitle = 0;
@@ -443,11 +447,12 @@ int RunMain(int argc, char** argv) {
         }
 
         // 3. Drain per-slot FIFO rings and render the latest complete frame for each slot.
-        // Round-robin with a 14 ms frame budget keeps the compositor window responsive at 60 FPS
-        // even at 128 active players, while <=24 players finish all tiles in a single tick.
-        uint32_t slotsRenderedThisTick = 0;
+        // Intermediate skipped frames are replayed in CPU-only state mode so GXState
+        // (projections, viewports, vertex formats, textures, TEV) never desyncs.
+        const auto tRenderStart = std::chrono::steady_clock::now();
         const uint32_t slotLimit = std::min<uint32_t>(layoutCount, SharedGpuCompositor::kMaxSlots);
-        const auto renderBudgetEnd = loopStart + std::chrono::milliseconds(14);
+        uint32_t slotsRenderedThisTick = 0;
+        const auto renderBudgetEnd = tRenderStart + std::chrono::milliseconds(14);
         for (uint32_t iter = 0; iter < slotLimit; ++iter) {
             if (slotsRenderedThisTick > 0 && std::chrono::steady_clock::now() >= renderBudgetEnd) {
                 break;
@@ -475,6 +480,7 @@ int RunMain(int argc, char** argv) {
                 continue;
             }
 
+            tl_activeSlot = &conn;
             bool haveValidFrame = false;
             SharedGpuCompositor::FrameHeader latestHdr{};
             uint64_t packetsConsumed = 0;
@@ -495,6 +501,11 @@ int RunMain(int argc, char** argv) {
                 scratchBuf.resize(hdr.fifoBytes);
                 SharedGpuCompositor::ReadRingBytes(arena, cursor, scratchBuf.data(), hdr.fifoBytes);
                 readTail += packetSize;
+                if (haveValidFrame && latestHdr.fifoBytes > 0) {
+                    // Replay superseded frame's GX state updates before replacing it with the newer frame.
+                    aurora_compositor_replay_state_only(s, fifoBuf.data(), latestHdr.fifoBytes, &TranslateClientPtr);
+                    ++totalStateReplayed;
+                }
                 latestHdr = hdr;
                 fifoBuf.swap(scratchBuf);
                 haveValidFrame = true;
@@ -515,18 +526,22 @@ int RunMain(int argc, char** argv) {
                 const uint32_t tileW = std::max<uint32_t>(1u, tileX2 - tileX);
                 const uint32_t tileH = std::max<uint32_t>(1u, tileY2 - tileY);
 
-                tl_activeSlot = &conn;
                 if (aurora_compositor_render_slot(s, fifoBuf.data(), latestHdr.fifoBytes,
                                                   tileX, tileY, tileW, tileH, &TranslateClientPtr)) {
                     ++slotsRenderedThisTick;
                     ++totalSlotsRendered;
                 }
-                tl_activeSlot = nullptr;
             }
+            tl_activeSlot = nullptr;
         }
+
+        const auto tPresentStart = std::chrono::steady_clock::now();
+        sumRenderMs += std::chrono::duration<double, std::milli>(tPresentStart - tRenderStart).count();
 
         // 4. Present the shared tiled canvas in ONE Present() call
         aurora_compositor_present_canvas();
+        const auto tPresentEnd = std::chrono::steady_clock::now();
+        sumPresentMs += std::chrono::duration<double, std::milli>(tPresentEnd - tPresentStart).count();
         ++presentedFrames;
         ++framesSinceTitle;
 
@@ -540,12 +555,18 @@ int RunMain(int argc, char** argv) {
                           activeCount, layoutCount, gridCols, gridRows,
                           ctrl->focusedSlot.load(std::memory_order_relaxed) + 1u, fps);
             SDL_SetWindowTitle(win, title);
-            std::fprintf(stderr, "[gpu-compositor] active=%u/%u grid=%ux%u total_slot_frames=%llu fps=%.1f\n",
+            const double denom = std::max<double>(1.0, static_cast<double>(framesSinceTitle));
+            std::fprintf(stderr, "[gpu-compositor] active=%u/%u grid=%ux%u slot_frames=%llu state_replayed=%llu fps=%.1f (drain=%.1fms render=%.1fms present=%.1fms)\n",
                          activeCount, layoutCount, gridCols, gridRows,
-                         static_cast<unsigned long long>(totalSlotsRendered), fps);
+                         static_cast<unsigned long long>(totalSlotsRendered),
+                         static_cast<unsigned long long>(totalStateReplayed), fps,
+                         sumDrainMs / denom, sumRenderMs / denom, sumPresentMs / denom);
             std::fflush(stderr);
             lastTitleUpdate = now;
             framesSinceTitle = 0;
+            sumDrainMs = 0.0;
+            sumRenderMs = 0.0;
+            sumPresentMs = 0.0;
         }
 
         // If vsync is off or no slots rendered, cap idle loop to ~60 Hz so we don't burn a CPU core

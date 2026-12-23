@@ -917,8 +917,8 @@ try {
                 }
                 while ($udp.Available -gt 0) {
                     $pkt = $udp.Receive([ref]$hostEp)
-                    if ($pkt.Length -eq 28 -and (Read-Be32 $pkt 0) -eq 0x4D4B574C -and [int](Read-Be32 $pkt 4) -eq 1) {
-                        $hPage = [int](Read-Be32 $pkt 20)
+                    if ($pkt.Length -eq 28 -and (Read-Be32 $pkt 0) -eq 0x4D4B574C -and (Read-Be32 $pkt 4) -eq 1) {
+                        $hPage = (Read-Be32 $pkt 20)
                         if ($hPage -eq 0x9D) {
                             $hostReady = $true
                             break
@@ -958,16 +958,17 @@ try {
             $pkt = $udp.Receive([ref]$remoteEp)
             if ($pkt.Length -ne 28 -and $pkt.Length -ne 40) { continue }
             $magic = Read-Be32 $pkt 0
-            $id = [int](Read-Be32 $pkt 4)
-            if ($id -lt 1 -or $id -gt $Count) { continue }
+            $rawId = Read-Be32 $pkt 4
+            if ($rawId -lt 1 -or $rawId -gt $Count) { continue }
+            $id = [int]$rawId
             $now = Get-Date
 
             if ($magic -eq 0x4D4B574C -and $pkt.Length -eq 28) {
-                $state = [int](Read-Be32 $pkt 8)
-                $players = [int](Read-Be32 $pkt 12)
-                $section = [int](Read-Be32 $pkt 16)
-                $page = [int](Read-Be32 $pkt 20)
-                $trans = [int](Read-Be32 $pkt 24)
+                $state = (Read-Be32 $pkt 8)
+                $players = (Read-Be32 $pkt 12)
+                $section = (Read-Be32 $pkt 16)
+                $page = (Read-Be32 $pkt 20)
+                $trans = (Read-Be32 $pkt 24)
                 $roomStatus[$id] = [pscustomobject]@{
                     State = $state; Players = $players; Section = $section
                     Page = $page; Transition = $trans; SeenAt = $now
@@ -976,11 +977,11 @@ try {
                     throw "Instance $id reached a network error dialog (page 0x4D); inspect $($launched[$id - 1].Directory)\UserData\Logs."
                 }
             } elseif ($magic -eq 0x4D4B574E) {
-                $role = [int](Read-Be32 $pkt 8)
-                $matchState = [int](Read-Be32 $pkt 12)
-                $sdkPlayers = [int](Read-Be32 $pkt 16)
+                $role = (Read-Be32 $pkt 8)
+                $matchState = (Read-Be32 $pkt 12)
+                $sdkPlayers = (Read-Be32 $pkt 16)
                 $w0 = Read-Be32 $pkt 20
-                $suspended = [int](Read-Be32 $pkt 24)
+                $suspended = (Read-Be32 $pkt 24)
                 $connCount = Get-PopCount $w0
                 $maskKey = ('{0:X8}' -f $w0)
                 if ($pkt.Length -eq 40) {

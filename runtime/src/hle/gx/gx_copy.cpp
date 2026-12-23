@@ -2,6 +2,7 @@
 #include "gx_internal.h"
 
 #include "settings_overlay.h"
+#include "shared_gpu_compositor.h"
 
 #include <dolphin/gx/GXAurora.h>
 
@@ -144,7 +145,9 @@ extern "C" void GX__CopyDisp_8016fc38(uint32_t da, uint32_t c) {
         // Present immediately so post-copy draws don't leak into this frame. Join at the DONE phase
         // (not the cheaper SEALED phase GXDrawDone waits for) because ImGui's draw lists, owned by
         // Aurora's render worker, replay during encode; aurora_end_frame would join here anyway.
-        aurora_wait_for_frame_worker();
+        if (!SharedGpuCompositor::IsClient()) {
+            aurora_wait_for_frame_worker();
+        }
     }
     ++g_gxFrameCount;
     VI_HLE_SetXfbReady(da);

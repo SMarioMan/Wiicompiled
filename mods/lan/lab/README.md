@@ -18,6 +18,9 @@ Run from `Wiicompiled\` in PowerShell:
 # 24-player hands-off CPU auto-drive
 .\mods\lan\lab\start-lan-lobby.ps1 -Count 24 -Release .\release-lan-24-win64 -AutoDrive
 
+# 128-player visible splitscreen on a single GPU via Shared GPU Compositor
+.\mods\lan\lab\start-lan-lobby.ps1 -Count 128 -Release .\release-lan-128-win64 -SharedGpuCompositor -AutoDrive
+
 # 128-player headless test lobby
 .\mods\lan\lab\start-lan-lobby.ps1 -Count 128 -Release .\release-lan-128-win64 -Headless -ClockDivisor 4
 
@@ -55,6 +58,8 @@ Automatically prepares NTFS hard-linked instance folders (`lab\p01..pN`), seeds 
 | `-GameCubeAdapterUnlimited` *(alias `-GCUnlimited`)* | `switch` | Off | Launch/attach GameCubeAdapterUnlimited and assign 1:1 controllers (`--gc-adapter-unlimited --controller-slot=N`). |
 | `-GcuPath` | `string` | `E:\...\GameCubeAdapterUnlimited.exe` | Path to `GameCubeAdapterUnlimited.exe` when `-GameCubeAdapterUnlimited` is used. |
 | `-SingleGpu` | `switch` | Off | Force single-GPU selection without multi-GPU scheduling. |
+| `-SharedGpuCompositor` | `switch` | Off | Render all `Count` players (up to 128) in **one tiled window** on **one GPU device** (bypasses Windows WDDM ~54-device/GPU cap). Resizing dynamically reflows the grid; `F11` toggles borderless fullscreen; clicking a tile focuses it for debug keyboard input. |
+| `-Borderless` | `switch` | Off | Start the `-SharedGpuCompositor` window in borderless fullscreen (or borderless multi-monitor span when combined with `-OriginX`/`-OriginY`/`-ScreenWidth`/`-ScreenHeight`). |
 | `-HighCountOpt` | `switch` | Off | Enable optional runtime visual culling optimizations (`MKW_HIGH_COUNT_OPT=1`) for >12p races (off by default). |
 | `-KartCullCap` | `int` (`0..128`) | `0` (default `20` when `-HighCountOpt` is set) | Override `MKW_OPT_KART_CULL` (max nearest frustum-visible karts rendered when `playerCount > 12`). |
 | `-AutoDrive` *(alias `-CpuDrive`)* | `switch` | Off | Let CPU AI drive all local racers (`--lan-cpu`). |
@@ -144,6 +149,14 @@ Displays a live table of every loopback LAN instance's room/race state by listen
 | `--gc-adapter-unlimited` | Read GameCube controller state from GameCubeAdapterUnlimited shared memory. |
 | `--controller-slot=N` | Pin this instance to 1-based controller slot `N` (`1..128`). |
 | `--allow-software-gpu` | Allow software GPU fallback if no hardware adapter is available. |
+| `--gpu-compositor` | Run as the master Shared GPU Compositor process (owns the single GPU device & tiled window). |
+| `--gpu-client` | Run as a zero-GPU client streaming GX FIFO frames to the compositor over shared memory. |
+| `--gpu-slot=N` | 1-based tile slot (`1..128`) for `--gpu-client` (defaults to `--lan-id`). |
+| `--gpu-clients=N` | Expected client count (`1..128`) for `--gpu-compositor` initial grid layout. |
+| `--gpu-grid=CxR` | Fixed grid override (e.g., `16x8`) for `--gpu-compositor`; omit for automatic dynamic layout. |
+| `--gpu-size=WxH` | Initial window width/height (supports multi-monitor spanning, e.g., `3840x1080`). |
+| `--gpu-origin=X,Y` | Initial window top-left coordinate (supports negative multi-monitor coordinates). |
+| `--gpu-borderless` | Start `--gpu-compositor` in borderless fullscreen / borderless span mode. |
 | `--race[=<courseId>]` | Boot directly into a race/battle (course `0x00..0x29`), bypassing menus. |
 | `--race-mode=MODE` | Mode for `--race`: `vs`, `team-vs`, `balloon`, `coin`, `gp`, `tt`. |
 | `--race-players=N` | Active player count for `--race` (`1..capacity`). |

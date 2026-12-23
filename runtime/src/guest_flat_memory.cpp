@@ -1,4 +1,5 @@
 #include "guest_flat_memory.h"
+#include "shared_gpu_compositor.h"
 
 #include <algorithm>
 #include <atomic>
@@ -555,9 +556,20 @@ void Initialize(const std::vector<RegionRequest>& regions) {
         Section section;
         section.size = rounded;
 #if defined(_WIN32)
+        wchar_t shmName[96]{};
+        const wchar_t* mappingName = nullptr;
+        uint32_t backingId = UINT32_MAX;
+        if (SharedGpuCompositor::IsClient()) {
+            if (key.backing == Backing::Mem1) backingId = 0u;
+            else if (key.backing == Backing::Mem2) backingId = 1u;
+            if (backingId != UINT32_MAX) {
+                SharedGpuCompositor::FormatMemSectionName(shmName, 96, SharedGpuCompositor::SlotIndex(), backingId);
+                mappingName = shmName;
+            }
+        }
         section.handle = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
                                             static_cast<DWORD>(rounded >> 32),
-                                            static_cast<DWORD>(rounded & 0xFFFFFFFFu), nullptr);
+                                            static_cast<DWORD>(rounded & 0xFFFFFFFFu), mappingName);
         if (section.handle == nullptr) {
             throw std::runtime_error(LastErrorText("CreateFileMapping for guest RAM"));
         }
@@ -565,6 +577,9 @@ void Initialize(const std::vector<RegionRequest>& regions) {
             MapViewOfFile(section.handle, FILE_MAP_ALL_ACCESS, 0, 0, static_cast<SIZE_T>(rounded)));
         if (section.hostView == nullptr) {
             throw std::runtime_error(LastErrorText("MapViewOfFile for the host guest-RAM alias"));
+        }
+        if (backingId != UINT32_MAX) {
+            SharedGpuCompositor::RegisterClientBacking(backingId, section.hostView, rounded);
         }
 #else
         // The section is an anonymous shared-memory object: the SAME physical pages get mapped

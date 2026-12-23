@@ -4,6 +4,7 @@
 #include "guest_interrupt_context.h"
 #include "ppc_runtime.h"
 #include "aurora_events.h"
+#include "shared_gpu_compositor.h"
 #include "settings_overlay.h"
 #include "fiber_manager.h"
 #include "platform/host_platform.h"
@@ -392,7 +393,7 @@ void AdvanceRetrace(CpuContext* ctx, Clock::time_point retraceStamp, bool servic
         const bool shouldSubmit = frameActive && (shouldPresentXfb || shouldPresentBlack);
 
         if (shouldSubmit) {
-            if (!isBlack || settings_overlay::StartupScreenVisible()) {
+            if (!SharedGpuCompositor::IsClient() && (!isBlack || settings_overlay::StartupScreenVisible())) {
                 // Normal presentation: draw overlay on top of GX content
                 settings_overlay::Draw();
             }
@@ -667,32 +668,20 @@ void VI_HLE_PresentFrame(bool presentedXfb, bool paceToRetrace) {
         const uint32_t retracesElapsed = retraceCount - s_lastPacedRetraceCount;
         paceThisFrame = retracesElapsed == 0;
         s_lastPacedRetraceCount = retraceCount;
-        // aurora_report_producer_paced needs a different signal than the pace-wait above: the guest
-        // self-paces via VIWaitForRetrace, so one retrace per produced frame is the healthy locked-60
-        // cadence, and zero only happens when production outruns VI. "Kept up" means <=1 retrace
-        // elapsed; 2+ means a boundary was missed, so Aurora seals that frame without its interpolated
-        // slots (a windowed backstop lowers the slot target only under sustained overload).
-        aurora_report_producer_paced(retracesElapsed <= 1);
-        // Stamp the sealed frame's presentation schedule so Aurora paces interpolated slots against
-        // this same VI timeline. Anchor to the NEXT retrace boundary, not the period just produced,
-        // since slots anchored to the current period would already be expired by seal time. Encoding
-        // overruns are corrected by sliding the whole slot group forward onto a later boundary of this
-        // same grid, so this stays the single cadence authority. Anchors must also be strictly
-        // monotonic: two frames sealed before lastRetrace advances would collide on one boundary and
-        // burst-present, so a colliding anchor steps onto the next grid point instead of repeating it.
-        uint64_t anchorNanos = baseNanos + intervalNanos;
-        if (s_lastPresentAnchorNanos != 0 && anchorNanos <= s_lastPresentAnchorNanos) {
-            anchorNanos = s_lastPresentAnchorNanos + intervalNanos;
+        if (!SharedGpuCompositor::IsClient()) {
+            aurora_report_producer_paced(retracesElapsed <= 1);
+            uint64_t anchorNanos = baseNanos + intervalNanos;
+            if (s_lastPresentAnchorNanos != 0 && anchorNanos <= s_lastPresentAnchorNanos) {
+                anchorNanos = s_lastPresentAnchorNanos + intervalNanos;
+            }
+            s_lastPresentAnchorNanos = anchorNanos;
+            aurora_set_present_schedule(anchorNanos, intervalNanos);
         }
-        s_lastPresentAnchorNanos = anchorNanos;
-        aurora_set_present_schedule(anchorNanos, intervalNanos);
     } else {
-        // Retrace-context presents (VI black, boot) have no display period of
-        // their own to subdivide; present as soon as the frame is ready. The
-        // schedule grid is gone, so the anchor cursor must not constrain the
-        // next paced frame.
         s_lastPresentAnchorNanos = 0;
-        aurora_set_present_schedule(0, 0);
+        if (!SharedGpuCompositor::IsClient()) {
+            aurora_set_present_schedule(0, 0);
+        }
     }
 
     EndAuroraFrame();

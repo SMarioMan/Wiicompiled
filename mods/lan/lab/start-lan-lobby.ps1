@@ -44,6 +44,8 @@ param(
     [switch]$GameCubeAdapterUnlimited,
     [string]$GcuPath = 'E:\Projects\mario-kart-multiplayer\0-Global\GameCubeAdapterUnlimited.exe',
     [switch]$SingleGpu,
+    [switch]$SharedGpuCompositor,
+    [switch]$Borderless,
     [switch]$HighCountOpt,
     [ValidateRange(0, 128)][int]$KartCullCap = 0,
     [Alias('CpuDrive')]
@@ -712,10 +714,14 @@ if (-not $Headless -and -not $SingleGpu -and $effectiveApiGlobal -eq 'vulkan' -a
 }
 
 $launched = @()
+$compositorProc = $null
 $success = $false
 $startedAt = Get-Date
 
 try {
+    if ($SharedGpuCompositor -and $Headless) {
+        throw "-SharedGpuCompositor cannot be combined with -Headless."
+    }
     if ($GameCubeAdapterUnlimited -and -not $Headless) {
         $gcuProc = @(Get-Process -Name 'GameCubeAdapterUnlimited' -ErrorAction SilentlyContinue)
         if ($gcuProc.Count -eq 0) {
@@ -732,16 +738,68 @@ try {
     }
 
     $aspectTag = if ($useWidescreen) { '16:9' } else { '4:3' }
-    $modeLabel = if ($Headless) { 'headless' } else { ('windowed {0}x{1} @ {2}x{3} ({4})' -f $GridCols, $gridRows, $CellWidth, $CellHeight, $aspectTag) }
+    $modeLabel = if ($Headless) {
+        'headless'
+    } elseif ($SharedGpuCompositor) {
+        ('shared-gpu-compositor ({0}x{1}{2})' -f $ScreenWidth, $ScreenHeight, $(if ($Borderless) { ', borderless' } else { ', resizable' }))
+    } else {
+        ('windowed {0}x{1} @ {2}x{3} ({4})' -f $GridCols, $gridRows, $CellWidth, $CellHeight, $aspectTag)
+    }
     if ($AutoDrive) { $modeLabel += ', auto-drive' }
     if ($SharedAudioMix -and -not $Headless) { $modeLabel += ', shared-audio-mix' }
     if ($GameCubeAdapterUnlimited -and -not $Headless) { $modeLabel += ', gc-adapter-unlimited (1:1)' }
     Write-Host ("Starting {0} instance(s) from {1} (capacity {2}, {3}, SharedCache={4})..." -f `
         $Count, $Release, $capacity, $modeLabel, $SharedCacheDir)
 
-    # For >=48 visible instances, stagger client launches by 0.5s so late clients
-    # do not sit behind a >60s serial DWC host join queue and hit error page 0x4D.
-    $effectiveGap = if ($PSBoundParameters.ContainsKey('Gap')) { $Gap } elseif ($Count -ge 48) { 0.5 } elseif ($Count -ge 32) { 0.05 } else { $Gap }
+    if ($SharedGpuCompositor) {
+        $compArgs = @('--gpu-compositor', "--gpu-clients=$Count")
+        if ($ScreenWidth -gt 0 -and $ScreenHeight -gt 0) {
+            $compArgs += "--gpu-size=${ScreenWidth}x${ScreenHeight}"
+        }
+        if ($PSBoundParameters.ContainsKey('OriginX') -or $PSBoundParameters.ContainsKey('OriginY')) {
+            $compArgs += "--gpu-origin=${OriginX},${OriginY}"
+        }
+        if ($PSBoundParameters.ContainsKey('GridCols') -and $GridCols -gt 0) {
+            $compArgs += "--gpu-grid=${GridCols}x${gridRows}"
+        }
+        if ($Borderless) {
+            $compArgs += '--gpu-borderless'
+        }
+        $env:MKW_SHARED_CACHE_DIR = $SharedCacheDir
+        $env:MKW_SHARED_CACHE_READONLY = '0'
+        if ($useVkGpuLayer -and $gpuSchedule.Count -gt 0 -and $gpuSchedule[0] -ne 'headless') {
+            $env:MKW_VK_GPU_INDEX = "$($gpuSchedule[0])"
+        } elseif ($dx12Schedule.Count -gt 0 -and $dx12Schedule[0] -ne 'headless') {
+            $env:MKW_GPU_INDEX = "$($dx12Schedule[0])"
+        } else {
+            Remove-Item Env:MKW_VK_GPU_INDEX -ErrorAction SilentlyContinue
+            Remove-Item Env:MKW_GPU_INDEX -ErrorAction SilentlyContinue
+        }
+        $compOut = Join-Path $LabDir 'compositor_stdout.log'
+        $compErr = Join-Path $LabDir 'compositor_stderr.log'
+        Write-Host ("Launching master Shared GPU Compositor ({0})..." -f ($compArgs -join ' '))
+        $compositorProc = Start-Process -FilePath (Join-Path $instanceDirs[0] 'WiiCompiledLAN.exe') `
+            -ArgumentList $compArgs -WorkingDirectory $instanceDirs[0] -NoNewWindow `
+            -RedirectStandardOutput $compOut -RedirectStandardError $compErr -PassThru
+        Start-Sleep -Milliseconds 1500
+        if ($compositorProc.HasExited) {
+            throw "Shared GPU Compositor exited early with code $($compositorProc.ExitCode); check $compErr"
+        }
+    }
+
+    # For >=48 visible instances, stagger client launches so late clients do not
+    # sit behind a >60s serial DWC host join queue and hit error page 0x4D.
+    $effectiveGap = if ($PSBoundParameters.ContainsKey('Gap')) {
+        $Gap
+    } elseif ($SharedGpuCompositor -and $Count -ge 48) {
+        0.15
+    } elseif ($Count -ge 48) {
+        0.5
+    } elseif ($Count -ge 32) {
+        0.05
+    } else {
+        $Gap
+    }
     if (-not $Headless -and $Count -ge 48) {
         $env:MKW_HIGH_COUNT = '1'
     } else {
@@ -762,7 +820,10 @@ try {
     for ($i = 1; $i -le $Count; $i++) {
         $instDir = $instanceDirs[$i - 1]
         $instHeadless = [bool]$Headless
-        if ($useVkGpuLayer) {
+        if ($SharedGpuCompositor) {
+            Remove-Item Env:MKW_VK_GPU_INDEX -ErrorAction SilentlyContinue
+            Remove-Item Env:MKW_GPU_INDEX -ErrorAction SilentlyContinue
+        } elseif ($useVkGpuLayer) {
             $slotKey = $gpuSchedule[$i - 1]
             if ($slotKey -eq 'headless') {
                 $instHeadless = $true
@@ -806,7 +867,12 @@ try {
             }
         }
         $argsList = @()
-        if ($instHeadless) { $argsList += '--headless' }
+        if ($SharedGpuCompositor) {
+            $argsList += '--gpu-client'
+            $argsList += "--gpu-slot=$i"
+            if ($SharedAudioMix) { $argsList += '--shared-audio-mix' }
+            elseif ($i -gt 1 -and -not $AllAudio) { $argsList += '--no-audio' }
+        } elseif ($instHeadless) { $argsList += '--headless' }
         elseif ($SharedAudioMix) { $argsList += '--shared-audio-mix' }
         elseif ($i -gt 1 -and -not $AllAudio) { $argsList += '--no-audio' }
         if ($AutoDrive) { $argsList += '--lan-cpu' }
@@ -1021,6 +1087,9 @@ try {
             if ($entry.Process -and -not $entry.Process.HasExited) {
                 $entry.Process.Kill()
             }
+        }
+        if ($compositorProc -and -not $compositorProc.HasExited) {
+            $compositorProc.Kill()
         }
         if ($StopAfterReady -and $success) {
             Write-Host "Stopped all $Count instances (-StopAfterReady)."

@@ -65,6 +65,8 @@
 #include "abi_bridge.h"
 #include "audio_backend.h"
 #include "shared_audio_mix.h"
+#include "shared_gpu_compositor.h"
+#include "gpu_compositor_main.h"
 #include "boot_race.h"
 #include "guest_abi/guest_region.h"
 #include "guest_flat_memory.h"
@@ -793,7 +795,7 @@ void MarkFatalErrorReported() {
 }
 
 void ShowRuntimeFatalPopup(std::string_view category, std::string_view details) noexcept {
-    if (g_headless || g_fatalPopupShown.exchange(true, std::memory_order_acq_rel)) {
+    if (g_headless || SharedGpuCompositor::IsClient() || g_fatalPopupShown.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
 
@@ -1363,7 +1365,10 @@ int RuntimeMain(int argc, char** argv) {
     InstallPosixMemoryFaultHandler();
 #endif
     const bool isLocalLan = std::any_of(argv + 1, argv + argc,
-                                        [](const char* arg) { return std::string_view(arg) == "--lan-local"; });
+                                        [](const char* arg) {
+                                            const std::string_view sv(arg);
+                                            return sv == "--lan-local" || sv == "--gpu-compositor";
+                                        });
     if (!isLocalLan) {
         InitializeProcessTranscript(argc, argv);
     }
@@ -1391,9 +1396,78 @@ int RuntimeMain(int argc, char** argv) {
         [](const char* arg) { return std::string_view(arg) == "--gc-adapter-unlimited"; });
     uint32_t controllerSlot = 0;
 
+    bool gpuCompositorMode = false;
+    bool gpuClientMode = false;
+    uint32_t gpuSlot = 0;
+    uint32_t gpuGridCols = 0;
+    uint32_t gpuGridRows = 0;
+    uint32_t gpuWinW = 0;
+    uint32_t gpuWinH = 0;
+    bool gpuHasOrigin = false;
+    int32_t gpuOriginX = 0;
+    int32_t gpuOriginY = 0;
+    bool gpuBorderless = false;
+    uint32_t gpuExpectedClients = 0;
+
     try {
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg(argv[i]);
+            if (arg == "--gpu-compositor") {
+                gpuCompositorMode = true;
+                continue;
+            }
+            if (arg == "--gpu-client") {
+                gpuClientMode = true;
+                continue;
+            }
+            if (arg == "--gpu-borderless") {
+                gpuBorderless = true;
+                continue;
+            }
+            if (arg.rfind("--gpu-slot=", 0) == 0) {
+                const long parsed = std::strtol(argv[i] + 11, nullptr, 10);
+                if (parsed < 1 || parsed > 128) {
+                    throw std::invalid_argument("--gpu-slot requires a 1-based slot number in 1..128");
+                }
+                gpuSlot = static_cast<uint32_t>(parsed);
+                continue;
+            }
+            if (arg.rfind("--gpu-clients=", 0) == 0) {
+                const long parsed = std::strtol(argv[i] + 14, nullptr, 10);
+                if (parsed < 1 || parsed > 128) {
+                    throw std::invalid_argument("--gpu-clients requires a count in 1..128");
+                }
+                gpuExpectedClients = static_cast<uint32_t>(parsed);
+                continue;
+            }
+            if (arg.rfind("--gpu-grid=", 0) == 0) {
+                unsigned c = 0, r = 0;
+                if (std::sscanf(argv[i] + 11, "%ux%u", &c, &r) != 2 || c == 0 || r == 0) {
+                    throw std::invalid_argument("--gpu-grid requires CxR (e.g. 16x8)");
+                }
+                gpuGridCols = c;
+                gpuGridRows = r;
+                continue;
+            }
+            if (arg.rfind("--gpu-size=", 0) == 0) {
+                unsigned w = 0, h = 0;
+                if (std::sscanf(argv[i] + 11, "%ux%u", &w, &h) != 2 || w == 0 || h == 0) {
+                    throw std::invalid_argument("--gpu-size requires WxH (e.g. 3840x2160)");
+                }
+                gpuWinW = w;
+                gpuWinH = h;
+                continue;
+            }
+            if (arg.rfind("--gpu-origin=", 0) == 0) {
+                int ox = 0, oy = 0;
+                if (std::sscanf(argv[i] + 13, "%d,%d", &ox, &oy) != 2) {
+                    throw std::invalid_argument("--gpu-origin requires X,Y (e.g. 0,0 or -1920,0)");
+                }
+                gpuHasOrigin = true;
+                gpuOriginX = ox;
+                gpuOriginY = oy;
+                continue;
+            }
             if (arg.rfind("--controller-slot=", 0) == 0) {
                 const long parsed = std::strtol(argv[i] + 18, nullptr, 10);
                 if (parsed < 1 || parsed > 128) {
@@ -1404,12 +1478,27 @@ int RuntimeMain(int argc, char** argv) {
             }
             if (arg != "--headless" && arg != "--no-audio" && arg != "--allow-software-gpu" && arg != "--lan-cpu" && arg != "--shared-audio-mix" && arg != "--gc-adapter-unlimited" && !BootRace::ParseArgument(argv[i]) && !LanRuntime::ParseArgument(argv[i]) && !LayoutAccessAudit::ParseArgument(argv[i])) {
                 throw std::invalid_argument(std::string("Unknown command-line option '") + argv[i] +
-                                            "'; the game runtime only accepts --race[=<course id>], --race-cpu, --race-cpu-menu-input, --race-players=N, --race-laps=N, --race-mode=MODE, --race-roster=standard|diverse --headless --no-audio --allow-software-gpu --gc-adapter-unlimited and --controller-slot=N, LAN products also accept --lan-local, --lan-id=N, --lan-peers=N, --lan-host, --lan-join, --lan-bind=IP, --lan-peer=IP, --lan-cpu and --shared-audio-mix.");
+                                            "'; the game runtime only accepts --race[=<course id>], --race-cpu, --race-cpu-menu-input, --race-players=N, --race-laps=N, --race-mode=MODE, --race-roster=standard|diverse --headless --no-audio --allow-software-gpu --gc-adapter-unlimited --controller-slot=N --gpu-compositor --gpu-client --gpu-slot=N --gpu-clients=N --gpu-grid=CxR --gpu-size=WxH --gpu-origin=X,Y --gpu-borderless, LAN products also accept --lan-local, --lan-id=N, --lan-peers=N, --lan-host, --lan-join, --lan-bind=IP, --lan-peer=IP, --lan-cpu and --shared-audio-mix.");
             }
+        }
+        if (gpuCompositorMode) {
+            SharedGpuCompositor::ConfigureCompositor(
+                gpuGridCols, gpuGridRows, gpuWinW, gpuWinH,
+                gpuHasOrigin, gpuOriginX, gpuOriginY, gpuBorderless, gpuExpectedClients);
+            const int rc = GpuCompositor::RunMain(argc, argv);
+            SetRuntimeExitCodeImpl(rc);
+            ShutdownProcessTranscript();
+            return rc;
         }
         LayoutAccessAudit::SetExecutionContextProvider(&Fiber::GuestFiberManager::GetCurrentGuestThread);
         LayoutAccessAudit::SetPhase("startup");
         LanRuntime::Validate();
+        if (gpuClientMode) {
+            const uint32_t resolvedSlot = gpuSlot > 0 ? gpuSlot : (LanRuntime::Settings().instance > 0 ? LanRuntime::Settings().instance : 1u);
+            SharedGpuCompositor::ConfigureClient(resolvedSlot);
+            g_auroraRenderHostUi.store(false, std::memory_order_relaxed);
+            RT_LOGF("gpu-ipc", "shared GPU client enabled (slot=%u)\n", resolvedSlot);
+        }
         if (gcAdapterUnlimited && controllerSlot == 0) {
             const uint32_t instId = LanRuntime::Settings().instance;
             controllerSlot = instId > 0 ? instId : 1u;
@@ -1603,6 +1692,11 @@ int RuntimeMain(int argc, char** argv) {
         if (g_headless) {
             UpdateMkwDynamicAspectSurface(auroraConfig.windowWidth, auroraConfig.windowHeight);
             RT_LOG(RT_TAG_RUNTIME) << "graphics backend: headless (aurora skipped)" << std::endl;
+        } else if (SharedGpuCompositor::IsClient()) {
+            aurora_ipc_client_init();
+            UpdateMkwDynamicAspectSurface(auroraConfig.windowWidth, auroraConfig.windowHeight);
+            RT_LOG(RT_TAG_RUNTIME) << "graphics backend: shared-gpu-client (slot "
+                      << (SharedGpuCompositor::SlotIndex() + 1u) << ", zero local GPU)" << std::endl;
         } else {
             // SDL reads its device hints when the joystick subsystem starts, which
             // aurora_initialize does.
@@ -1680,6 +1774,9 @@ int RuntimeMain(int argc, char** argv) {
         
         // Shutdown fiber system
         Fiber::GuestFiberManager::Shutdown();
+        if (SharedGpuCompositor::IsClient()) {
+            SharedGpuCompositor::MarkSlotActive(SharedGpuCompositor::SlotIndex(), false);
+        }
         if (g_auroraInitialized.load(std::memory_order_acquire)) {
             WindowPlacementPersistence::Flush(true);
             Wiimote::Shutdown();

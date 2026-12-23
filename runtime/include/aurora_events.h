@@ -6,6 +6,7 @@
 #include "runtime_config.h"
 #include "gx_worker.h"
 #include "perf_stats.h"
+#include "shared_gpu_compositor.h"
 
 #include <aurora/aurora.h>
 #include <aurora/event.h>
@@ -143,6 +144,9 @@ void GxWorkerEndFrame(AuroraImguiFrame* imgui);
 void SetAuroraFrameGxBegun(bool begun);
 
 inline bool BeginAuroraFrame() {
+    if (SharedGpuCompositor::IsClient()) {
+        return true;
+    }
     if (GxWorker::ShouldDefer()) {
         // The window half can touch the surface and render targets the worker draws into.
         GxWorker::Sync();
@@ -169,6 +173,10 @@ inline bool BeginAuroraFrame() {
 // Ends the frame; with the GX worker, the game thread joins it here so the next frame never
 // overlaps guest memory the worker may still read.
 inline void EndAuroraFrame() {
+    if (SharedGpuCompositor::IsClient()) {
+        SharedGpuCompositor::FlushClientFrame();
+        return;
+    }
     if (GxWorker::ShouldDefer()) {
         AuroraImguiFrame* imgui = aurora_end_frame_window();
         if (!g_auroraRenderHostUi.load(std::memory_order_relaxed)) {
@@ -192,5 +200,13 @@ inline void EndAuroraFrame() {
 
 // Poll Aurora events and update cached window/framebuffer dimensions.
 inline void UpdateAuroraAndProcessEvents() {
+    if (SharedGpuCompositor::IsClient()) {
+        SharedGpuCompositor::DrainClientInputEvents();
+        if (SharedGpuCompositor::ClientShutdownRequested()) {
+            SharedGpuCompositor::MarkSlotActive(SharedGpuCompositor::SlotIndex(), false);
+            ExitForAuroraWindowClose();
+        }
+        return;
+    }
     ProcessAuroraEvents(aurora_update());
 }

@@ -8,6 +8,7 @@
 #include "motion_trick.h"
 #include "runtime_product.h"
 #include "shared_audio_mix.h"
+#include "shared_gpu_compositor.h"
 #include "test_pad_input.h"
 
 #include <algorithm>
@@ -372,6 +373,14 @@ extern "C" uint32_t PAD__Read_HLE(uint32_t statusPtr)
     SeedDefaultCharacterHighlight();
     LayoutExpandedVotePage();
     ApplyLanMenuInput(statuses[0], rumbleMask);
+    if (SharedGpuCompositor::IsClient()) {
+        if (SharedGpuCompositor::ApplyClientDebugKeyboard(
+                statuses[0].button, statuses[0].stickX, statuses[0].stickY,
+                statuses[0].triggerL, statuses[0].triggerR)) {
+            statuses[0].err = PAD_ERR_NONE;
+            rumbleMask |= 0x80000000u;
+        }
+    }
     if (const auto input = TestPadInput::ReadConfigured()) {
         statuses[0].err = PAD_ERR_NONE;
         rumbleMask |= 0x80000000u;

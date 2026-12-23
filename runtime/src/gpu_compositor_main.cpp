@@ -165,9 +165,10 @@ bool EnsureSlotReady(SlotConnection& conn) noexcept {
 }
 #endif
 
-// Compute optimal (cols, rows) for `count` tiles in a window of (winW, winH),
-// maximizing the visible 16:9 tile area so resizing or spanning across monitors
-// automatically adapts the grid shape.
+// Compute optimal (cols, rows) for `count` tiles in a window of (winW, winH).
+// Allows tile aspect ratios from 4:3 (narrowest) to 32:9 (widest) with the primary
+// goal of minimizing empty grid cells (gaps), and among equal/similar gap counts
+// preferring tiles closest to the ideal 16:9 aspect ratio.
 void ComputeDynamicGrid(uint32_t count, uint32_t winW, uint32_t winH,
                         uint32_t fixedCols, uint32_t fixedRows,
                         uint32_t& outCols, uint32_t& outRows) noexcept {
@@ -180,28 +181,58 @@ void ComputeDynamicGrid(uint32_t count, uint32_t winW, uint32_t winH,
     if (winW == 0) winW = 1920u;
     if (winH == 0) winH = 1080u;
 
-    constexpr double kTargetAspect = 16.0 / 9.0;
-    uint32_t bestCols = 1;
-    uint32_t bestRows = count;
-    double bestScore = -1.0;
+    constexpr double kMinAspect = 4.0 / 3.0;    // 1.3333...
+    constexpr double kMaxAspect = 32.0 / 9.0;   // 3.5555...
+    constexpr double kIdealAspect = 16.0 / 9.0; // 1.7777...
+    constexpr double kEps = 1e-3;
+
+    uint32_t bestValidCols = 0;
+    uint32_t bestValidRows = 0;
+    double bestValidScore = -1e18;
+
+    uint32_t bestFallbackCols = 1;
+    uint32_t bestFallbackRows = count;
+    double bestFallbackScore = -1e18;
 
     for (uint32_t cols = 1; cols <= count; ++cols) {
         const uint32_t rows = (count + cols - 1u) / cols;
         const double tileW = static_cast<double>(winW) / static_cast<double>(cols);
         const double tileH = static_cast<double>(winH) / static_cast<double>(rows);
-        const double fitW = std::min(tileW, tileH * kTargetAspect);
-        const double fitH = std::min(tileH, tileW / kTargetAspect);
-        const double area = fitW * fitH;
+        const double tileAspect = tileW / tileH;
         const double fillRatio = static_cast<double>(count) / static_cast<double>(cols * rows);
-        const double score = area * (0.95 + 0.05 * fillRatio);
-        if (score > bestScore) {
-            bestScore = score;
-            bestCols = cols;
-            bestRows = rows;
+        const double distIdeal = std::abs(std::log(tileAspect / kIdealAspect));
+
+        if (tileAspect >= kMinAspect - kEps && tileAspect <= kMaxAspect + kEps) {
+            // Strongly prioritize eliminating empty gaps (fillRatio -> 1.0),
+            // using proximity to 16:9 as tie-breaker / secondary preference.
+            // A 0-gap 32:9 tile (distIdeal = ln(2) ~= 0.693) beats a 3%-gap 16:9 tile.
+            const double score = fillRatio * 100.0 - distIdeal * 2.0;
+            if (score > bestValidScore) {
+                bestValidScore = score;
+                bestValidCols = cols;
+                bestValidRows = rows;
+            }
+        } else {
+            // Outside [4:3, 32:9]: minimize how far outside the band we are, then maximize fill.
+            const double outsideDist = (tileAspect < kMinAspect)
+                                           ? std::log(kMinAspect / tileAspect)
+                                           : std::log(tileAspect / kMaxAspect);
+            const double score = -outsideDist * 100.0 + fillRatio * 10.0 - distIdeal;
+            if (score > bestFallbackScore) {
+                bestFallbackScore = score;
+                bestFallbackCols = cols;
+                bestFallbackRows = rows;
+            }
         }
     }
-    outCols = bestCols;
-    outRows = bestRows;
+
+    if (bestValidCols > 0) {
+        outCols = bestValidCols;
+        outRows = bestValidRows;
+    } else {
+        outCols = bestFallbackCols;
+        outRows = bestFallbackRows;
+    }
 }
 
 void CompositorLogCallback(AuroraLogLevel level, const char* module, const char* message, unsigned int len) {
@@ -299,6 +330,8 @@ int RunMain(int argc, char** argv) {
                        cfg.gridCols, cfg.gridRows, gridCols, gridRows);
     ctrl->gridCols.store(gridCols, std::memory_order_release);
     ctrl->gridRows.store(gridRows, std::memory_order_release);
+    ctrl->tileWidth.store(std::max<uint32_t>(1u, winW / gridCols), std::memory_order_release);
+    ctrl->tileHeight.store(std::max<uint32_t>(1u, winH / gridRows), std::memory_order_release);
     aurora_compositor_clear_canvas();
 
     std::fprintf(stderr, "[gpu-compositor] started backend=%d window=%ux%u grid=%ux%u expected=%u borderless=%d\n",
@@ -337,6 +370,8 @@ int RunMain(int argc, char** argv) {
                     if (sz.native_fb_width > 0 && sz.native_fb_height > 0) {
                         winW = sz.native_fb_width;
                         winH = sz.native_fb_height;
+                        ctrl->tileWidth.store(std::max<uint32_t>(1u, winW / gridCols), std::memory_order_release);
+                        ctrl->tileHeight.store(std::max<uint32_t>(1u, winH / gridRows), std::memory_order_release);
                         aurora_compositor_clear_canvas();
                     }
                 } else if (ev->type == AURORA_SDL_EVENT) {
@@ -402,6 +437,8 @@ int RunMain(int argc, char** argv) {
             gridRows = newRows;
             ctrl->gridCols.store(gridCols, std::memory_order_release);
             ctrl->gridRows.store(gridRows, std::memory_order_release);
+            ctrl->tileWidth.store(std::max<uint32_t>(1u, winW / gridCols), std::memory_order_release);
+            ctrl->tileHeight.store(std::max<uint32_t>(1u, winH / gridRows), std::memory_order_release);
             aurora_compositor_clear_canvas();
         }
 

@@ -68,6 +68,8 @@ struct SharedGpuCtrlArena {
     std::atomic<uint32_t> expectedClients;
     std::atomic<uint32_t> gridCols;
     std::atomic<uint32_t> gridRows;
+    std::atomic<uint32_t> tileWidth;
+    std::atomic<uint32_t> tileHeight;
     std::atomic<uint32_t> focusedSlot; // 0-based slot receiving debug keyboard input
     alignas(64) std::atomic<uint64_t> activeMask[2];
     alignas(64) std::atomic<uint64_t> inputWriteHead;

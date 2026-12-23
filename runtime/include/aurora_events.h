@@ -202,6 +202,17 @@ inline void EndAuroraFrame() {
 inline void UpdateAuroraAndProcessEvents() {
     if (SharedGpuCompositor::IsClient()) {
         SharedGpuCompositor::DrainClientInputEvents();
+        if (auto* ctrl = SharedGpuCompositor::GetCtrlArena()) {
+            const uint32_t tw = ctrl->tileWidth.load(std::memory_order_acquire);
+            const uint32_t th = ctrl->tileHeight.load(std::memory_order_acquire);
+            static uint32_t s_lastTileW = 0;
+            static uint32_t s_lastTileH = 0;
+            if (tw > 0 && th > 0 && (tw != s_lastTileW || th != s_lastTileH)) {
+                s_lastTileW = tw;
+                s_lastTileH = th;
+                UpdateMkwDynamicAspectSurface(tw, th);
+            }
+        }
         if (SharedGpuCompositor::ClientShutdownRequested()) {
             SharedGpuCompositor::MarkSlotActive(SharedGpuCompositor::SlotIndex(), false);
             ExitForAuroraWindowClose();

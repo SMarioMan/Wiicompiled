@@ -596,15 +596,15 @@ def rank_texture(templates, rank, language):
         if use_en_suffix:
             en_suffix_key = 'th' if rank % 100 in (11, 12, 13) else {1: 'st', 2: 'nd', 3: 'rd'}.get(rank % 10, 'th')
             raw_suffix = clean[en_suffix_key]
-            target_sh = max(1, round(height * 0.455))
+            target_sh = max(1, round(height * 0.44))
             sw = max(1, round(raw_suffix.width * (target_sh / raw_suffix.height)))
-            max_sw = round(width * 0.345)
+            max_sw = round(width * 0.34)
             if sw > max_sw:
                 target_sh = max(1, round(target_sh * (max_sw / sw)))
                 sw = max_sw
             suffix_img = raw_suffix.resize((sw, target_sh), Image.Resampling.LANCZOS)
-            suffix_right = round(width * 0.968)
-            suffix_bottom = round(height * 0.968)
+            suffix_right = round(width * 0.962)
+            suffix_bottom = round(height * 0.972)
             suffix_pos = (suffix_right - suffix_img.width, suffix_bottom - suffix_img.height)
         else:
             _, suffix = split_original_glyph(images[11], 'digits')
@@ -615,18 +615,20 @@ def rank_texture(templates, rank, language):
             suffix_img = suffix.crop(sbox)
             suffix_pos = (sbox[0], sbox[1])
 
-        # Scale digits uniformly to digit_height, then compress horizontally only as needed
-        # so 2-digit and 3-digit ranks sit cleanly left of the ordinal suffix without overlap.
+        # Match original 10th-12th tight kerning: digits kiss/overlap their outer 3D
+        # black outlines (-11% for 2-digit, -13% for 3-digit) and tuck snugly against
+        # the ordinal suffix's left edge (~7.5% of canvas width) as one unified emblem.
         raw_digits = [clean[ch] for ch in text]
         scaled_widths = [max(1, round(im.width * (digit_height / im.height))) for im in raw_digits]
-        # Slight negative kerning (-4% of digit height) matches the tight italic overlap of 10th/11th/12th.
-        kern = -max(1, round(digit_height * 0.04)) if len(text) == 2 else -max(1, round(digit_height * 0.06))
+        kern = -max(1, round(digit_height * 0.11)) if len(text) == 2 else -max(1, round(digit_height * 0.13))
         total_w = sum(scaled_widths) + kern * (len(text) - 1)
-        left_margin = round(width * 0.028)
-        # Allow a tiny ~6px tuck under the suffix's left edge just like original 11th/12th.
-        max_digits_w = max(1, (suffix_pos[0] + round(width * 0.035)) - left_margin)
+        left_margin = round(width * 0.032)
+        tuck = round(width * 0.075)
+        max_digits_w = max(1, (suffix_pos[0] + tuck) - left_margin)
         h_scale = min(1.0, max_digits_w / total_w)
-        x = left_margin
+        actual_digits_w = round(total_w * h_scale)
+        # Right-align digits into the suffix tuck so narrow pairs (like 11/17/21) stay tightly joined.
+        x = max(left_margin, (suffix_pos[0] + tuck) - actual_digits_w)
         for raw, sw in zip(raw_digits, scaled_widths):
             dw = max(1, round(sw * h_scale))
             glyph = raw.resize((dw, digit_height), Image.Resampling.LANCZOS)

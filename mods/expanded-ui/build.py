@@ -564,36 +564,97 @@ def original_rank_artwork(templates):
         if digit in (2, 3): glyphs[str(digit)] = standardize_podium_fill(glyphs[str(digit)], palette)
     return images, glyphs
 
+GLYPHS_DIR = Path(__file__).resolve().parent / 'glyphs'
+
+@functools.lru_cache(maxsize=4)
+def load_clean_glyph_set(variant):
+    from PIL import Image
+    folder = GLYPHS_DIR / variant
+    required = [str(d) for d in range(10)] + ['st', 'nd', 'rd', 'th']
+    if not all((folder / f'{name}.png').is_file() for name in required):
+        return None
+    return {name: Image.open(folder / f'{name}.png').convert('RGBA') for name in required}
+
 def rank_texture(templates, rank, language):
-    # Every glyph, outline and shadow comes from the game's own rank artwork.
-    # First/second/third have podium palettes; remap their interior fill using
-    # the original non-podium row colors, retaining their original contours.
+    # Prefer clean Nano Banana master glyphs (unclipped 0-9 + st/nd/rd/th in exact
+    # 4th-12th gold/amber and multi-player silver/chrome palettes) when present;
+    # fall back to derived original cutouts otherwise.
     from PIL import Image
     images, glyphs = original_rank_artwork(templates); size = images[0].size
-    # English 21/22/23 use the original st/nd/rd artwork; other locales retain
-    # the non-podium suffix already authored in their twelfth-place image.
-    suffix_rank = rank % 10 if language in ('U', 'E') and rank % 100 not in (11,12,13) and rank % 10 in (1,2,3) else 12
-    _, suffix = split_original_glyph(images[suffix_rank-1], 'single' if suffix_rank < 10 else 'digits')
-    if suffix_rank == 12:
-        # Both numerals in 12 can join through their white strokes. All ink
-        # above the suffix's cap-height belongs to the numeral group.
-        from PIL import ImageDraw
-        mask = suffix.getchannel('A'); ImageDraw.Draw(mask).rectangle((0,0,size[0]-1, int(size[1]*.52)), fill=0); suffix.putalpha(mask)
-    else: suffix = standardize_podium_fill(suffix, original_row_palette(split_original_glyph(images[11], 'digits')[1]))
-    canvas = Image.new('RGBA', size); text = str(rank); pieces = [glyphs[digit] for digit in text]
-    boxes = [piece.getbbox() for piece in pieces]
-    if any(box is None for box in boxes): raise ValueError('Empty original digit')
-    widths = [box[2]-box[0] for box in boxes]; factor = min(1., (size[0]*.64)/(sum(widths)+2*(len(text)-1)))
-    x = int(size[0]*.035)
-    for piece, box, width in zip(pieces, boxes, widths):
-        glyph = piece.crop((box[0],0,box[2],size[1])); glyph = glyph.resize((max(1,round(width*factor)),size[1]),Image.Resampling.LANCZOS)
-        canvas.alpha_composite(glyph, (x,0)); x += glyph.width+2
-    suffix_box = suffix.getbbox()
-    if suffix_box is None: raise ValueError('Original rank has no ordinal suffix')
-    reference_suffix = split_original_glyph(images[11], 'digits')[1].getbbox()
-    suffix = suffix.crop(suffix_box)
-    canvas.alpha_composite(suffix, (reference_suffix[2]-suffix.width, reference_suffix[3]-suffix.height))
-    template = templates[11]; header = u32(template,u32(template,8)); offset = u32(template,header+8); encoded = bytearray(template[:offset]); struct.pack_into('>I',encoded,header+4,5); pixels = canvas.load(); width,height=size
+    width, height = size
+    colored = any(a >= 127 and max(r, g, b) - min(r, g, b) > 16 for r, g, b, a in images[3].getdata())
+    clean = load_clean_glyph_set('color' if colored else 'multi')
+
+    canvas = Image.new('RGBA', size)
+    text = str(rank)
+
+    if clean is not None:
+        # Match the exact vertical framing of original 10th-12th (y=4..124 on 180x128).
+        digit_top = max(1, round(height * 0.035))
+        digit_height = max(1, round(height * 0.925))
+        use_en_suffix = language in ('U', 'E')
+        if use_en_suffix:
+            en_suffix_key = 'th' if rank % 100 in (11, 12, 13) else {1: 'st', 2: 'nd', 3: 'rd'}.get(rank % 10, 'th')
+            raw_suffix = clean[en_suffix_key]
+            target_sh = max(1, round(height * 0.455))
+            sw = max(1, round(raw_suffix.width * (target_sh / raw_suffix.height)))
+            max_sw = round(width * 0.345)
+            if sw > max_sw:
+                target_sh = max(1, round(target_sh * (max_sw / sw)))
+                sw = max_sw
+            suffix_img = raw_suffix.resize((sw, target_sh), Image.Resampling.LANCZOS)
+            suffix_right = round(width * 0.968)
+            suffix_bottom = round(height * 0.968)
+            suffix_pos = (suffix_right - suffix_img.width, suffix_bottom - suffix_img.height)
+        else:
+            _, suffix = split_original_glyph(images[11], 'digits')
+            from PIL import ImageDraw
+            mask = suffix.getchannel('A'); ImageDraw.Draw(mask).rectangle((0, 0, width - 1, int(height * .52)), fill=0); suffix.putalpha(mask)
+            sbox = suffix.getbbox()
+            if sbox is None: raise ValueError('Original rank has no ordinal suffix')
+            suffix_img = suffix.crop(sbox)
+            suffix_pos = (sbox[0], sbox[1])
+
+        # Scale digits uniformly to digit_height, then compress horizontally only as needed
+        # so 2-digit and 3-digit ranks sit cleanly left of the ordinal suffix without overlap.
+        raw_digits = [clean[ch] for ch in text]
+        scaled_widths = [max(1, round(im.width * (digit_height / im.height))) for im in raw_digits]
+        # Slight negative kerning (-4% of digit height) matches the tight italic overlap of 10th/11th/12th.
+        kern = -max(1, round(digit_height * 0.04)) if len(text) == 2 else -max(1, round(digit_height * 0.06))
+        total_w = sum(scaled_widths) + kern * (len(text) - 1)
+        left_margin = round(width * 0.028)
+        # Allow a tiny ~6px tuck under the suffix's left edge just like original 11th/12th.
+        max_digits_w = max(1, (suffix_pos[0] + round(width * 0.035)) - left_margin)
+        h_scale = min(1.0, max_digits_w / total_w)
+        x = left_margin
+        for raw, sw in zip(raw_digits, scaled_widths):
+            dw = max(1, round(sw * h_scale))
+            glyph = raw.resize((dw, digit_height), Image.Resampling.LANCZOS)
+            canvas.alpha_composite(glyph, (x, digit_top))
+            x += dw + round(kern * h_scale)
+        canvas.alpha_composite(suffix_img, suffix_pos)
+    else:
+        suffix_rank = rank % 10 if language in ('U', 'E') and rank % 100 not in (11,12,13) and rank % 10 in (1,2,3) else 12
+        _, suffix = split_original_glyph(images[suffix_rank-1], 'single' if suffix_rank < 10 else 'digits')
+        if suffix_rank == 12:
+            from PIL import ImageDraw
+            mask = suffix.getchannel('A'); ImageDraw.Draw(mask).rectangle((0,0,size[0]-1, int(size[1]*.52)), fill=0); suffix.putalpha(mask)
+        else: suffix = standardize_podium_fill(suffix, original_row_palette(split_original_glyph(images[11], 'digits')[1]))
+        pieces = [glyphs[digit] for digit in text]
+        boxes = [piece.getbbox() for piece in pieces]
+        if any(box is None for box in boxes): raise ValueError('Empty original digit')
+        widths = [box[2]-box[0] for box in boxes]; factor = min(1., (size[0]*.64)/(sum(widths)+2*(len(text)-1)))
+        x = int(size[0]*.035)
+        for piece, box, w_piece in zip(pieces, boxes, widths):
+            glyph = piece.crop((box[0],0,box[2],size[1])); glyph = glyph.resize((max(1,round(w_piece*factor)),size[1]),Image.Resampling.LANCZOS)
+            canvas.alpha_composite(glyph, (x,0)); x += glyph.width+2
+        suffix_box = suffix.getbbox()
+        if suffix_box is None: raise ValueError('Original rank has no ordinal suffix')
+        reference_suffix = split_original_glyph(images[11], 'digits')[1].getbbox()
+        suffix = suffix.crop(suffix_box)
+        canvas.alpha_composite(suffix, (reference_suffix[2]-suffix.width, reference_suffix[3]-suffix.height))
+
+    template = templates[11]; header = u32(template,u32(template,8)); offset = u32(template,header+8); encoded = bytearray(template[:offset]); struct.pack_into('>I',encoded,header+4,5); pixels = canvas.load()
     for y in range(0,height,4):
         for x in range(0,width,4):
             for row in range(4):

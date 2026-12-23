@@ -11,6 +11,8 @@
 #include "shared_gpu_compositor.h"
 #include "test_pad_input.h"
 
+void SkipWristStrapScene();
+
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -366,6 +368,7 @@ extern "C" uint32_t PAD__Read_HLE(uint32_t statusPtr)
     FillTriggersHeldByButtons(statuses);
     InputBindings::Apply(statuses);
     MotionTrick::Apply(statuses);
+    SkipWristStrapScene();
     SkipEsrbNoticePage();
     SkipCheckMembersPage();
     UpdateSharedAudioRaceState();

@@ -526,15 +526,17 @@ if ($ClockDivisor -gt 1) {
 #   (avoids NVIDIA Blackwell >24-instance Vulkan context throttling and uses ~35% less VRAM).
 # - Explicit -GraphicsApi vulkan still supports multi-GPU distribution via VK_LAYER_MKW_gpu_select.
 $gpuSchedule = @()
+$dx12Schedule = @()
 $useVkGpuLayer = $false
 $effectiveApiGlobal = if ($GraphicsApi) { $GraphicsApi } elseif ($Count -ge 16 -and -not $Headless) { 'vulkan' } elseif (-not $Headless) { 'd3d12' } else { '' }
 if (-not $Headless -and $effectiveApiGlobal -eq 'd3d12' -and -not $prevGpuIndex) {
     try {
-        if (-not ('MkwDxgiAdapterPicker' -as [type])) {
+        if (-not ('MkwDxgiAdapterPicker3' -as [type])) {
             Add-Type -TypeDefinition @"
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
-public class MkwDxgiAdapterPicker {
+public class MkwDxgiAdapterPicker3 {
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     public struct DXGI_ADAPTER_DESC1 {
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string Description;
@@ -569,42 +571,74 @@ public class MkwDxgiAdapterPicker {
     }
     [DllImport("dxgi.dll")]
     static extern int CreateDXGIFactory1(ref Guid riid, out IDXGIFactory1 ppFactory);
-    public static string PickBest() {
+    public static string[] ListAll() {
+        var list = new List<string>();
+        var seenLuids = new HashSet<long>();
+        var seenNames = new HashSet<string>();
         Guid g = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
         IDXGIFactory1 fac;
-        if (CreateDXGIFactory1(ref g, out fac) != 0 || fac == null) return "";
-        int hwIdx = 0, bestIdx = -1;
-        ulong bestVram = 0;
-        string bestName = "";
+        if (CreateDXGIFactory1(ref g, out fac) != 0 || fac == null) return list.ToArray();
+        int hwIdx = 0;
         for (uint i = 0; ; i++) {
             IDXGIAdapter1 adp;
             if (fac.EnumAdapters1(i, out adp) != 0) break;
             DXGI_ADAPTER_DESC1 d;
             if (adp.GetDesc1(out d) == 0 && (d.Flags & 2) == 0) {
-                ulong vram = (ulong)d.DedicatedVideoMemory;
-                if (bestIdx < 0 || vram > bestVram) {
-                    bestIdx = hwIdx;
-                    bestVram = vram;
-                    bestName = d.Description;
+                if (seenLuids.Add(d.AdapterLuid) && seenNames.Add(d.Description)) {
+                    ulong vramMiB = (ulong)d.DedicatedVideoMemory / (1024UL * 1024UL);
+                    list.Add(hwIdx + "|" + d.Description + "|" + vramMiB);
                 }
                 hwIdx++;
             }
             Marshal.ReleaseComObject(adp);
         }
         Marshal.ReleaseComObject(fac);
-        if (bestIdx < 0) return "";
-        return bestIdx + "|" + bestName + "|" + (bestVram / (1024UL * 1024UL));
+        return list.ToArray();
     }
 }
 "@
         }
-        $picked = [MkwDxgiAdapterPicker]::PickBest()
-        if ($picked) {
-            $parts = $picked -split '\|'
+        $dxGpus = @()
+        foreach ($row in [MkwDxgiAdapterPicker3]::ListAll()) {
+            $parts = $row -split '\|'
             if ($parts.Count -ge 3) {
-                $env:MKW_GPU_INDEX = $parts[0]
-                Write-Host ("DX12 GPU selected: MKW_GPU_INDEX={0} ({1}, {2} MiB VRAM)" -f $parts[0], $parts[1], $parts[2])
+                $dxGpus += [pscustomobject]@{ DxIndex = [int]$parts[0]; Name = $parts[1]; VramMiB = [int]$parts[2] }
             }
+        }
+        if ($dxGpus.Count -gt 0) {
+            # Sort largest VRAM first. NVIDIA Windows WDDM caps at ~54 simultaneous GPU
+            # devices per GPU (both D3D12 and Vulkan), and each D3D12 instance uses ~290 MiB
+            # VRAM. Cap each hardware GPU at min(48, floor(VramMiB / 320)) and overflow any
+            # remaining instances to secondary GPUs, then D3D12 WARP software fallback.
+            $sortedDx = @($dxGpus | Sort-Object -Property VramMiB -Descending)
+            if ($SingleGpu) { $sortedDx = @($sortedDx[0]) }
+            $dxCounts = @{}
+            $assigned = 0
+            foreach ($g in $sortedDx) {
+                $cap = [math]::Min(48, [math]::Max(1, [int][math]::Floor($g.VramMiB / 320)))
+                $take = [math]::Min($cap, $Count - $assigned)
+                for ($k = 0; $k -lt $take; $k++) {
+                    $dx12Schedule += "$($g.DxIndex)"
+                    $assigned++
+                }
+                if ($take -gt 0) { $dxCounts["$($g.DxIndex)"] = $take }
+            }
+            $overflowTake = $Count - $assigned
+            if ($overflowTake -gt 0) {
+                for ($k = 0; $k -lt $overflowTake; $k++) { $dx12Schedule += 'headless' }
+                $dxCounts['headless'] = $overflowTake
+            }
+            $summaryParts = @()
+            foreach ($g in $sortedDx) {
+                $key = "$($g.DxIndex)"
+                if ($dxCounts.ContainsKey($key)) {
+                    $summaryParts += ("GPU{0}={1} ({2} inst, {3} MiB VRAM)" -f $g.DxIndex, $g.Name, $dxCounts[$key], $g.VramMiB)
+                }
+            }
+            if ($dxCounts.ContainsKey('headless')) {
+                $summaryParts += ("Headless overflow ({0} inst; PC hardware GPU cap={1})" -f $dxCounts['headless'], $assigned)
+            }
+            Write-Host ("DX12 GPU schedule: {0}" -f ($summaryParts -join '; '))
         }
     } catch {}
 }
@@ -624,7 +658,7 @@ if (-not $Headless -and -not $SingleGpu -and $effectiveApiGlobal -eq 'vulkan' -a
                 $curIdx = -1
             }
         }
-        if ($vkGpus.Count -ge 2) {
+        if ($vkGpus.Count -ge 1) {
             $nvLines = @(& 'nvidia-smi' '--query-gpu=name,memory.free' '--format=csv,noheader,nounits' 2>$null)
             foreach ($nv in $nvLines) {
                 $parts = $nv -split ','
@@ -636,34 +670,40 @@ if (-not $Headless -and -not $SingleGpu -and $effectiveApiGlobal -eq 'vulkan' -a
                     }
                 }
             }
-            # Sort largest free VRAM first. Pin all Vulkan instances to the primary
-            # high-VRAM GPU (e.g. RTX 5080) up to 48 instances (NVIDIA Windows Vulkan
-            # hits a hard ~54 simultaneous VkDevice limit per GPU and crashes in
-            # vulkan-1.dll at instance #55+). For >48 instances, overflow onto
-            # secondary GPUs (up to 48 per GPU) so 64+ player lobbies launch cleanly.
-            $maxPerVkGpu = 48
+            # Sort largest free VRAM first. NVIDIA Windows WDDM caps at ~54 simultaneous
+            # GPU devices per GPU; cap each GPU at min(48, floor(FreeMiB / 220)) and
+            # overflow remaining instances onto secondary GPUs, then D3D12 WARP software.
             $sortedGpus = @($vkGpus | Sort-Object -Property FreeMiB -Descending)
             $gpuCounts = @{}
-            for ($k = 0; $k -lt $Count; $k++) {
-                $slotGpuIdx = [math]::Min([int][math]::Floor($k / $maxPerVkGpu), $sortedGpus.Count - 1)
-                $chosen = $sortedGpus[$slotGpuIdx]
-                $gpuSchedule += $chosen.VkIndex
-                if (-not $gpuCounts.ContainsKey($chosen.VkIndex)) { $gpuCounts[$chosen.VkIndex] = 0 }
-                $gpuCounts[$chosen.VkIndex]++
+            $assigned = 0
+            foreach ($g in $sortedGpus) {
+                $cap = [math]::Min(48, [math]::Max(1, [int][math]::Floor($g.FreeMiB / 220)))
+                $take = [math]::Min($cap, $Count - $assigned)
+                for ($k = 0; $k -lt $take; $k++) {
+                    $gpuSchedule += "$($g.VkIndex)"
+                    $assigned++
+                }
+                if ($take -gt 0) { $gpuCounts["$($g.VkIndex)"] = $take }
+            }
+            $overflowTake = $Count - $assigned
+            if ($overflowTake -gt 0) {
+                for ($k = 0; $k -lt $overflowTake; $k++) { $gpuSchedule += 'headless' }
+                $gpuCounts['headless'] = $overflowTake
             }
             $useVkGpuLayer = $true
             $env:VK_ADD_LAYER_PATH = $Release
             $env:VK_INSTANCE_LAYERS = if ($prevVkLayers) { "$prevVkLayers;VK_LAYER_MKW_gpu_select" } else { 'VK_LAYER_MKW_gpu_select' }
             $summaryParts = @()
             foreach ($g in $sortedGpus) {
-                if ($gpuCounts.ContainsKey($g.VkIndex)) {
-                    $summaryParts += ("GPU{0}={1} ({2} inst, {3} MiB free)" -f $g.VkIndex, $g.Name, $gpuCounts[$g.VkIndex], $g.FreeMiB)
+                $key = "$($g.VkIndex)"
+                if ($gpuCounts.ContainsKey($key)) {
+                    $summaryParts += ("GPU{0}={1} ({2} inst, {3} MiB free)" -f $g.VkIndex, $g.Name, $gpuCounts[$key], $g.FreeMiB)
                 }
             }
-            Write-Host ("Vulkan GPU schedule: {0}" -f ($summaryParts -join '; '))
-            if ($Count -gt ($maxPerVkGpu * $sortedGpus.Count)) {
-                Write-Warning ("Count={0} exceeds {1} Vulkan instances across {2} GPU(s); NVIDIA Vulkan caps at ~54 VkDevices/GPU. Consider -GraphicsApi d3d12 for 96+ visible instances." -f $Count, ($maxPerVkGpu * $sortedGpus.Count), $sortedGpus.Count)
+            if ($gpuCounts.ContainsKey('headless')) {
+                $summaryParts += ("Headless overflow ({0} inst; PC hardware GPU cap={1})" -f $gpuCounts['headless'], $assigned)
             }
+            Write-Host ("Vulkan GPU schedule: {0}" -f ($summaryParts -join '; '))
         }
     } catch {} finally {
         $ErrorActionPreference = $prevEap
@@ -721,27 +761,52 @@ try {
     $seenGpuWriter = @{}
     for ($i = 1; $i -le $Count; $i++) {
         $instDir = $instanceDirs[$i - 1]
+        $instHeadless = [bool]$Headless
         if ($useVkGpuLayer) {
-            $gpuIdx = $gpuSchedule[$i - 1]
-            $env:MKW_VK_GPU_INDEX = "$gpuIdx"
-            if ($gpuCounts.Count -gt 1) {
-                # Keep one Dawn SQLite cache per GPU architecture; let the first instance
-                # on each GPU populate it read-write and subsequent ones open read-only.
-                $gpuCacheDir = if ($gpuIdx -eq $gpuSchedule[0]) { $SharedCacheDir } else { "${SharedCacheDir}_gpu$gpuIdx" }
-                if (-not (Test-Path -LiteralPath $gpuCacheDir)) {
-                    New-Item -ItemType Directory -Path $gpuCacheDir -Force | Out-Null
+            $slotKey = $gpuSchedule[$i - 1]
+            if ($slotKey -eq 'headless') {
+                $instHeadless = $true
+                Remove-Item Env:MKW_VK_GPU_INDEX -ErrorAction SilentlyContinue
+            } else {
+                $env:MKW_VK_GPU_INDEX = "$slotKey"
+                $gpuCacheDir = if ($slotKey -eq $gpuSchedule[0]) { $SharedCacheDir } else { "${SharedCacheDir}_gpu$slotKey" }
+                if ($gpuCounts.Count -gt 1) {
+                    if (-not (Test-Path -LiteralPath $gpuCacheDir)) {
+                        New-Item -ItemType Directory -Path $gpuCacheDir -Force | Out-Null
+                    }
+                    $env:MKW_SHARED_CACHE_DIR = $gpuCacheDir
+                    if (-not $seenGpuWriter.ContainsKey($slotKey)) {
+                        $seenGpuWriter[$slotKey] = $true
+                        $env:MKW_SHARED_CACHE_READONLY = '0'
+                    } else {
+                        $env:MKW_SHARED_CACHE_READONLY = '1'
+                    }
                 }
-                $env:MKW_SHARED_CACHE_DIR = $gpuCacheDir
-                if (-not $seenGpuWriter.ContainsKey($gpuIdx)) {
-                    $seenGpuWriter[$gpuIdx] = $true
-                    $env:MKW_SHARED_CACHE_READONLY = '0'
-                } else {
-                    $env:MKW_SHARED_CACHE_READONLY = '1'
+            }
+        } elseif ($dx12Schedule.Count -eq $Count) {
+            $slotKey = $dx12Schedule[$i - 1]
+            if ($slotKey -eq 'headless') {
+                $instHeadless = $true
+                Remove-Item Env:MKW_GPU_INDEX -ErrorAction SilentlyContinue
+            } else {
+                $env:MKW_GPU_INDEX = "$slotKey"
+                $gpuCacheDir = if ($slotKey -eq $dx12Schedule[0]) { $SharedCacheDir } else { "${SharedCacheDir}_dx$slotKey" }
+                if ($dxCounts.Count -gt 1) {
+                    if (-not (Test-Path -LiteralPath $gpuCacheDir)) {
+                        New-Item -ItemType Directory -Path $gpuCacheDir -Force | Out-Null
+                    }
+                    $env:MKW_SHARED_CACHE_DIR = $gpuCacheDir
+                    if (-not $seenGpuWriter.ContainsKey($slotKey)) {
+                        $seenGpuWriter[$slotKey] = $true
+                        $env:MKW_SHARED_CACHE_READONLY = '0'
+                    } else {
+                        $env:MKW_SHARED_CACHE_READONLY = '1'
+                    }
                 }
             }
         }
         $argsList = @()
-        if ($Headless) { $argsList += '--headless' }
+        if ($instHeadless) { $argsList += '--headless' }
         elseif ($SharedAudioMix) { $argsList += '--shared-audio-mix' }
         elseif ($i -gt 1 -and -not $AllAudio) { $argsList += '--no-audio' }
         if ($AutoDrive) { $argsList += '--lan-cpu' }

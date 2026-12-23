@@ -1617,12 +1617,24 @@ int RuntimeMain(int argc, char** argv) {
         auroraConfig.logCallback = &RuntimeAuroraLogCallback;
         auroraConfig.logLevel = LOG_DEBUG;
         RuntimeConfigFile::MigrateLegacyForceAspect();
-        const bool configWidescreen = RuntimeConfigFile::WidescreenEnabled(true);
-        const bool forceAspect = RuntimeConfigFile::ForceAspectEnabled();
+        bool configWidescreen = RuntimeConfigFile::WidescreenEnabled(true);
+        bool forceAspect = RuntimeConfigFile::ForceAspectEnabled();
         auroraConfig.windowWidth = configWidescreen ? 854 : 640;
         auroraConfig.windowHeight = 480;
         auroraConfig.windowWidth = RuntimeConfigFile::WindowWidth(auroraConfig.windowWidth);
         auroraConfig.windowHeight = RuntimeConfigFile::WindowHeight(auroraConfig.windowHeight);
+        if (SharedGpuCompositor::IsClient()) {
+            configWidescreen = true;
+            forceAspect = false;
+            if (auto* ctrl = SharedGpuCompositor::GetCtrlArena()) {
+                const uint32_t tw = ctrl->tileWidth.load(std::memory_order_acquire);
+                const uint32_t th = ctrl->tileHeight.load(std::memory_order_acquire);
+                if (tw > 0 && th > 0) {
+                    auroraConfig.windowWidth = tw;
+                    auroraConfig.windowHeight = th;
+                }
+            }
+        }
         auroraConfig.hasWindowPosition = RuntimeConfigFile::WindowPosition(
             auroraConfig.windowPosX, auroraConfig.windowPosY);
         const bool secondaryLocalInstance = g_multiInstance && LanRuntime::Settings().instance > 1;

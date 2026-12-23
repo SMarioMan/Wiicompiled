@@ -205,11 +205,10 @@ inline void UpdateAuroraAndProcessEvents() {
         if (auto* ctrl = SharedGpuCompositor::GetCtrlArena()) {
             const uint32_t tw = ctrl->tileWidth.load(std::memory_order_acquire);
             const uint32_t th = ctrl->tileHeight.load(std::memory_order_acquire);
-            static uint32_t s_lastTileW = 0;
-            static uint32_t s_lastTileH = 0;
-            if (tw > 0 && th > 0 && (tw != s_lastTileW || th != s_lastTileH)) {
-                s_lastTileW = tw;
-                s_lastTileH = th;
+            if (tw > 0 && th > 0) {
+                // Keep EGG::Screen canvas records synced every frame (idempotent & cheap),
+                // matching ApplyPendingMkwDynamicAspectSurface() so boot/scene resets never
+                // revert the tile back to stock 4:3 or 16:9 and cause squishing.
                 UpdateMkwDynamicAspectSurface(tw, th);
             }
         }

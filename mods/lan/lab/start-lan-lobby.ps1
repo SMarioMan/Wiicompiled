@@ -165,7 +165,7 @@ if ($GridCols -le 0) {
 $gridRows = [int][math]::Ceiling($Count / [double]$GridCols)
 if ($CellWidth -le 0) { $CellWidth = [math]::Max(120, [int][math]::Floor($ScreenWidth / [double]$GridCols)) }
 if ($CellHeight -le 0) { $CellHeight = [math]::Max(90, [int][math]::Floor($ScreenHeight / [double]$gridRows)) }
-$useWidescreen = ($CellWidth / [double]$CellHeight) -gt (4.0 / 3.0 + 0.001)
+$useWidescreen = [bool]$SharedGpuCompositor -or (($CellWidth / [double]$CellHeight) -gt (4.0 / 3.0 + 0.001))
 
 # --- 2. Prepare / expand portable instance directories via NTFS hard links ---
 $dvdRoot = (Resolve-Path -LiteralPath (Join-Path $Release 'DATA')).Path -replace '\\', '/'

@@ -1408,6 +1408,8 @@ int RuntimeMain(int argc, char** argv) {
     int32_t gpuOriginY = 0;
     bool gpuBorderless = false;
     uint32_t gpuExpectedClients = 0;
+    uint32_t gpuSlotStart = 1;
+    uint32_t gpuSlotCount = 0;
 
     try {
         for (int i = 1; i < argc; ++i) {
@@ -1438,6 +1440,22 @@ int RuntimeMain(int argc, char** argv) {
                     throw std::invalid_argument("--gpu-clients requires a count in 1..128");
                 }
                 gpuExpectedClients = static_cast<uint32_t>(parsed);
+                continue;
+            }
+            if (arg.rfind("--gpu-slot-start=", 0) == 0) {
+                const long parsed = std::strtol(argv[i] + 17, nullptr, 10);
+                if (parsed < 1 || parsed > 128) {
+                    throw std::invalid_argument("--gpu-slot-start requires a 1-based slot in 1..128");
+                }
+                gpuSlotStart = static_cast<uint32_t>(parsed);
+                continue;
+            }
+            if (arg.rfind("--gpu-slot-count=", 0) == 0) {
+                const long parsed = std::strtol(argv[i] + 17, nullptr, 10);
+                if (parsed < 1 || parsed > 128) {
+                    throw std::invalid_argument("--gpu-slot-count requires a count in 1..128");
+                }
+                gpuSlotCount = static_cast<uint32_t>(parsed);
                 continue;
             }
             if (arg.rfind("--gpu-grid=", 0) == 0) {
@@ -1484,7 +1502,8 @@ int RuntimeMain(int argc, char** argv) {
         if (gpuCompositorMode) {
             SharedGpuCompositor::ConfigureCompositor(
                 gpuGridCols, gpuGridRows, gpuWinW, gpuWinH,
-                gpuHasOrigin, gpuOriginX, gpuOriginY, gpuBorderless, gpuExpectedClients);
+                gpuHasOrigin, gpuOriginX, gpuOriginY, gpuBorderless, gpuExpectedClients,
+                gpuSlotStart, gpuSlotCount);
             const int rc = GpuCompositor::RunMain(argc, argv);
             SetRuntimeExitCodeImpl(rc);
             ShutdownProcessTranscript();

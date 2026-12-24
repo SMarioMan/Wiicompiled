@@ -112,6 +112,8 @@ struct Config {
     bool hasOrigin = false;
     bool borderless = false;
     uint32_t expectedClients = 0;
+    uint32_t slotStart = 0; // 0-based first slot owned by this compositor shard
+    uint32_t slotCount = 0; // 0 = all slots (unsharded)
 };
 
 inline Config& State() noexcept {
@@ -133,7 +135,8 @@ inline void ConfigureClient(uint32_t oneBasedSlot) noexcept {
 
 inline void ConfigureCompositor(uint32_t cols, uint32_t rows, uint32_t winW, uint32_t winH,
                                 bool hasOrigin, int32_t ox, int32_t oy, bool borderless,
-                                uint32_t expectedClients) noexcept {
+                                uint32_t expectedClients,
+                                uint32_t oneBasedSlotStart = 1u, uint32_t slotCount = 0u) noexcept {
     Config& cfg = State();
     cfg.isCompositor = true;
     cfg.isClient = false;
@@ -146,6 +149,8 @@ inline void ConfigureCompositor(uint32_t cols, uint32_t rows, uint32_t winW, uin
     cfg.originY = oy;
     cfg.borderless = borderless;
     cfg.expectedClients = expectedClients;
+    cfg.slotStart = (oneBasedSlotStart >= 1u && oneBasedSlotStart <= kMaxSlots) ? (oneBasedSlotStart - 1u) : 0u;
+    cfg.slotCount = slotCount;
 }
 
 #ifdef _WIN32
@@ -402,7 +407,7 @@ inline void FlushClientFrame() noexcept {
             }
             const uint64_t sub = slot->framesSubmitted.load(std::memory_order_relaxed);
             const uint64_t ren = slot->framesRendered.load(std::memory_order_acquire);
-            s_currentFrameStateOnly = (sub > ren) && ((sub - ren) >= 2u);
+            s_currentFrameStateOnly = (sub > ren) && ((sub - ren) >= 4u);
             aurora_ipc_client_set_skip_draws(s_currentFrameStateOnly);
             slot->lastHeartbeatMs.store(NowMs(), std::memory_order_release);
         }

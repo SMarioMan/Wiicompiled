@@ -45,6 +45,7 @@ param(
     [string]$GcuPath = 'E:\Projects\mario-kart-multiplayer\0-Global\GameCubeAdapterUnlimited.exe',
     [switch]$SingleGpu,
     [switch]$SharedGpuCompositor,
+    [ValidateRange(0, 16)][int]$CompositorShards = 0,
     [switch]$Borderless,
     [switch]$HighCountOpt,
     [ValidateRange(0, 128)][int]$KartCullCap = 0,
@@ -752,38 +753,135 @@ try {
         $Count, $Release, $capacity, $modeLabel, $SharedCacheDir)
 
     if ($SharedGpuCompositor) {
-        $compArgs = @('--gpu-compositor', "--gpu-clients=$Count")
-        if ($ScreenWidth -gt 0 -and $ScreenHeight -gt 0) {
-            $compArgs += "--gpu-size=${ScreenWidth}x${ScreenHeight}"
-        }
-        if ($PSBoundParameters.ContainsKey('OriginX') -or $PSBoundParameters.ContainsKey('OriginY')) {
-            $compArgs += "--gpu-origin=${OriginX},${OriginY}"
-        }
-        if ($PSBoundParameters.ContainsKey('GridCols') -and $GridCols -gt 0) {
-            $compArgs += "--gpu-grid=${GridCols}x${gridRows}"
-        }
-        if ($Borderless) {
-            $compArgs += '--gpu-borderless'
-        }
-        $env:MKW_SHARED_CACHE_DIR = $SharedCacheDir
-        $env:MKW_SHARED_CACHE_READONLY = '0'
-        if ($useVkGpuLayer -and $gpuSchedule.Count -gt 0 -and $gpuSchedule[0] -ne 'headless') {
-            $env:MKW_VK_GPU_INDEX = "$($gpuSchedule[0])"
-        } elseif ($dx12Schedule.Count -gt 0 -and $dx12Schedule[0] -ne 'headless') {
-            $env:MKW_GPU_INDEX = "$($dx12Schedule[0])"
+        $effectiveShards = if ($CompositorShards -gt 0) {
+            [Math]::Min($CompositorShards, $Count)
+        } elseif ($Count -le 8) {
+            1
+        } elseif ($Count -le 32) {
+            4
+        } elseif ($Count -le 64) {
+            8
         } else {
-            Remove-Item Env:MKW_VK_GPU_INDEX -ErrorAction SilentlyContinue
-            Remove-Item Env:MKW_GPU_INDEX -ErrorAction SilentlyContinue
+            16
         }
-        $compOut = Join-Path $LabDir 'compositor_stdout.log'
-        $compErr = Join-Path $LabDir 'compositor_stderr.log'
-        Write-Host ("Launching master Shared GPU Compositor ({0})..." -f ($compArgs -join ' '))
-        $compositorProc = Start-Process -FilePath (Join-Path $instanceDirs[0] 'WiiCompiledLAN.exe') `
-            -ArgumentList $compArgs -WorkingDirectory $instanceDirs[0] -NoNewWindow `
-            -RedirectStandardOutput $compOut -RedirectStandardError $compErr -PassThru
-        Start-Sleep -Milliseconds 1500
-        if ($compositorProc.HasExited) {
-            throw "Shared GPU Compositor exited early with code $($compositorProc.ExitCode); check $compErr"
+
+        # Collect distinct hardware GPU indices so shards scale across dual GPUs (e.g. RTX 5080 + RTX 3070 Ti).
+        $availVkGpus = @()
+        if ($useVkGpuLayer -and $gpuSchedule.Count -gt 0) {
+            $availVkGpus = @($gpuSchedule | Where-Object { $_ -ne 'headless' } | Select-Object -Unique)
+        }
+        $availDxGpus = @()
+        if ($dx12Schedule.Count -gt 0) {
+            $availDxGpus = @($dx12Schedule | Where-Object { $_ -ne 'headless' } | Select-Object -Unique)
+        }
+
+        if ($effectiveShards -le 1) {
+            $compArgs = @('--gpu-compositor', "--gpu-clients=$Count")
+            if ($ScreenWidth -gt 0 -and $ScreenHeight -gt 0) {
+                $compArgs += "--gpu-size=${ScreenWidth}x${ScreenHeight}"
+            }
+            if ($PSBoundParameters.ContainsKey('OriginX') -or $PSBoundParameters.ContainsKey('OriginY')) {
+                $compArgs += "--gpu-origin=${OriginX},${OriginY}"
+            }
+            if ($PSBoundParameters.ContainsKey('GridCols') -and $GridCols -gt 0) {
+                $compArgs += "--gpu-grid=${GridCols}x${gridRows}"
+            }
+            if ($Borderless) {
+                $compArgs += '--gpu-borderless'
+            }
+            $env:MKW_SHARED_CACHE_DIR = $SharedCacheDir
+            $env:MKW_SHARED_CACHE_READONLY = '0'
+            if ($availVkGpus.Count -gt 0) {
+                $env:MKW_VK_GPU_INDEX = "$($availVkGpus[0])"
+            } elseif ($availDxGpus.Count -gt 0) {
+                $env:MKW_GPU_INDEX = "$($availDxGpus[0])"
+            } else {
+                Remove-Item Env:MKW_VK_GPU_INDEX -ErrorAction SilentlyContinue
+                Remove-Item Env:MKW_GPU_INDEX -ErrorAction SilentlyContinue
+            }
+            $compOut = Join-Path $LabDir 'compositor_stdout.log'
+            $compErr = Join-Path $LabDir 'compositor_stderr.log'
+            Write-Host ("Launching master Shared GPU Compositor ({0})..." -f ($compArgs -join ' '))
+            $compositorProc = Start-Process -FilePath (Join-Path $instanceDirs[0] 'WiiCompiledLAN.exe') `
+                -ArgumentList $compArgs -WorkingDirectory $instanceDirs[0] -NoNewWindow `
+                -RedirectStandardOutput $compOut -RedirectStandardError $compErr -PassThru
+            Start-Sleep -Milliseconds 1500
+            if ($compositorProc.HasExited) {
+                throw "Shared GPU Compositor exited early with code $($compositorProc.ExitCode); check $compErr"
+            }
+        } else {
+            # Pick a clean super-grid (sCols x sRows) for the seamless borderless compositor shards.
+            $sCols = 1; $sRows = $effectiveShards
+            for ($c = [int][Math]::Floor([Math]::Sqrt($effectiveShards)); $c -ge 1; $c--) {
+                if (($effectiveShards % $c) -eq 0) {
+                    $sCols = $c
+                    $sRows = [int]($effectiveShards / $c)
+                    break
+                }
+            }
+            $totalW = if ($ScreenWidth -gt 0) { $ScreenWidth } else { 2560 }
+            $totalH = if ($ScreenHeight -gt 0) { $ScreenHeight } else { 1440 }
+            $baseOx = $OriginX
+            $baseOy = $OriginY
+            Write-Host ("Launching {0} seamless borderless Shared GPU Compositor shards ({1}x{2} super-grid over {3}x{4}, GPUs={5})..." -f `
+                $effectiveShards, $sCols, $sRows, $totalW, $totalH, `
+                $(if ($availVkGpus.Count -gt 0) { $availVkGpus -join ',' } elseif ($availDxGpus.Count -gt 0) { $availDxGpus -join ',' } else { 'auto' }))
+
+            $slotCursor = 1
+            $baseSlotsPerShard = [int][Math]::Floor($Count / $effectiveShards)
+            $extraSlots = $Count % $effectiveShards
+            $shardProcs = @()
+            for ($k = 0; $k -lt $effectiveShards; $k++) {
+                $thisCount = $baseSlotsPerShard + $(if ($k -lt $extraSlots) { 1 } else { 0 })
+                if ($thisCount -le 0) { continue }
+                $sc = $k % $sCols
+                $sr = [int][Math]::Floor($k / $sCols)
+                $x0 = $baseOx + [int][Math]::Floor($sc * $totalW / $sCols)
+                $x1 = $baseOx + [int][Math]::Floor(($sc + 1) * $totalW / $sCols)
+                $y0 = $baseOy + [int][Math]::Floor($sr * $totalH / $sRows)
+                $y1 = $baseOy + [int][Math]::Floor(($sr + 1) * $totalH / $sRows)
+                $sw = [Math]::Max(64, $x1 - $x0)
+                $sh = [Math]::Max(64, $y1 - $y0)
+
+                $compArgs = @(
+                    '--gpu-compositor',
+                    "--gpu-clients=$Count",
+                    "--gpu-slot-start=$slotCursor",
+                    "--gpu-slot-count=$thisCount",
+                    "--gpu-size=${sw}x${sh}",
+                    "--gpu-origin=${x0},${y0}",
+                    '--gpu-borderless'
+                )
+                $env:MKW_SHARED_CACHE_DIR = $SharedCacheDir
+                $env:MKW_SHARED_CACHE_READONLY = if ($k -eq 0) { '0' } else { '1' }
+                if ($availVkGpus.Count -gt 0) {
+                    # Weight primary GPU (index 0, e.g. RTX 5080) ~62% and secondary GPU ~38%
+                    $gpuIdx = if ($availVkGpus.Count -ge 2 -and (($k % 8) -ge 5)) { $availVkGpus[1] } else { $availVkGpus[$k % $availVkGpus.Count] }
+                    $env:MKW_VK_GPU_INDEX = "$gpuIdx"
+                } elseif ($availDxGpus.Count -gt 0) {
+                    $gpuIdx = $availDxGpus[$k % $availDxGpus.Count]
+                    $env:MKW_GPU_INDEX = "$gpuIdx"
+                } else {
+                    Remove-Item Env:MKW_VK_GPU_INDEX -ErrorAction SilentlyContinue
+                    Remove-Item Env:MKW_GPU_INDEX -ErrorAction SilentlyContinue
+                }
+                $compOut = Join-Path $LabDir $(if ($k -eq 0) { 'compositor_stdout.log' } else { "compositor_shard${k}_stdout.log" })
+                $compErr = Join-Path $LabDir $(if ($k -eq 0) { 'compositor_stderr.log' } else { "compositor_shard${k}_stderr.log" })
+                $p = Start-Process -FilePath (Join-Path $instanceDirs[0] 'WiiCompiledLAN.exe') `
+                    -ArgumentList $compArgs -WorkingDirectory $instanceDirs[0] -NoNewWindow `
+                    -RedirectStandardOutput $compOut -RedirectStandardError $compErr -PassThru
+                $shardProcs += $p
+                if ($k -eq 0) {
+                    # Let primary shard initialize ctrl arena before secondary shards attach.
+                    Start-Sleep -Milliseconds 800
+                    if ($p.HasExited) {
+                        throw "Primary Shared GPU Compositor shard exited early with code $($p.ExitCode); check $compErr"
+                    }
+                }
+                $slotCursor += $thisCount
+            }
+            Start-Sleep -Milliseconds 800
+            $compositorProc = $shardProcs[0]
         }
     }
 

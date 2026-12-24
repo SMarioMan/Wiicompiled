@@ -257,16 +257,25 @@ int RunMain(int argc, char** argv) {
         RT_LOG(RT_TAG_RUNTIME) << "Failed to create Shared GPU Compositor control arena." << std::endl;
         return 1;
     }
-    ctrl->compositorPid.store(GetCurrentProcessId(), std::memory_order_release);
-    // Keep the single Shared GPU Compositor above Normal so 128 CPU-bound game
-    // clients cannot preempt it for hundreds of milliseconds per frame.
-    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
-    ctrl->shutdownRequested.store(0u, std::memory_order_release);
-    ctrl->expectedClients.store(cfg.expectedClients, std::memory_order_release);
-    ctrl->focusedSlot.store(0u, std::memory_order_release);
-    ctrl->activeMask[0].store(0u, std::memory_order_release);
-    ctrl->activeMask[1].store(0u, std::memory_order_release);
-    ctrl->compositorAliveMs.store(static_cast<uint32_t>(SharedGpuCompositor::NowMs()), std::memory_order_release);
+    const uint32_t shardStart = std::min<uint32_t>(cfg.slotStart, SharedGpuCompositor::kMaxSlots - 1u);
+    const bool isSharded = (cfg.slotCount > 0u);
+    const uint32_t shardCount = isSharded
+        ? std::min<uint32_t>(cfg.slotCount, SharedGpuCompositor::kMaxSlots - shardStart)
+        : SharedGpuCompositor::kMaxSlots;
+    const bool isPrimaryShard = (shardStart == 0u);
+
+    // Keep each Shared GPU Compositor shard above Normal so 128 CPU-bound game
+    // clients cannot preempt rendering, without starving system/host startup.
+    SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+    if (isPrimaryShard) {
+        ctrl->compositorPid.store(GetCurrentProcessId(), std::memory_order_release);
+        ctrl->shutdownRequested.store(0u, std::memory_order_release);
+        ctrl->expectedClients.store(cfg.expectedClients, std::memory_order_release);
+        ctrl->focusedSlot.store(0u, std::memory_order_release);
+        ctrl->activeMask[0].store(0u, std::memory_order_release);
+        ctrl->activeMask[1].store(0u, std::memory_order_release);
+        ctrl->compositorAliveMs.store(static_cast<uint32_t>(SharedGpuCompositor::NowMs()), std::memory_order_release);
+    }
 
     const auto appDataDir = RuntimeConfigFile::ApplicationDataDirectory();
     std::filesystem::path cacheDir = appDataDir / "Cache";
@@ -331,16 +340,20 @@ int RunMain(int argc, char** argv) {
     uint32_t winW = info.windowSize.native_fb_width > 0 ? info.windowSize.native_fb_width : auroraConfig.windowWidth;
     uint32_t winH = info.windowSize.native_fb_height > 0 ? info.windowSize.native_fb_height : auroraConfig.windowHeight;
     uint32_t gridCols = 1, gridRows = 1;
-    ComputeDynamicGrid(std::max<uint32_t>(1u, cfg.expectedClients), winW, winH,
+    const uint32_t initialLayoutCount = isSharded ? shardCount : std::max<uint32_t>(1u, cfg.expectedClients);
+    ComputeDynamicGrid(initialLayoutCount, winW, winH,
                        cfg.gridCols, cfg.gridRows, gridCols, gridRows);
-    ctrl->gridCols.store(gridCols, std::memory_order_release);
-    ctrl->gridRows.store(gridRows, std::memory_order_release);
-    ctrl->tileWidth.store(std::max<uint32_t>(1u, winW / gridCols), std::memory_order_release);
-    ctrl->tileHeight.store(std::max<uint32_t>(1u, winH / gridRows), std::memory_order_release);
+    if (isPrimaryShard) {
+        ctrl->gridCols.store(gridCols, std::memory_order_release);
+        ctrl->gridRows.store(gridRows, std::memory_order_release);
+        ctrl->tileWidth.store(std::max<uint32_t>(1u, winW / gridCols), std::memory_order_release);
+        ctrl->tileHeight.store(std::max<uint32_t>(1u, winH / gridRows), std::memory_order_release);
+    }
     aurora_compositor_clear_canvas();
 
-    std::fprintf(stderr, "[gpu-compositor] started backend=%d window=%ux%u grid=%ux%u expected=%u borderless=%d\n",
-                 static_cast<int>(info.backend), winW, winH, gridCols, gridRows, cfg.expectedClients,
+    std::fprintf(stderr, "[gpu-compositor] started backend=%d window=%ux%u grid=%ux%u slots=[%u..%u] expected=%u borderless=%d\n",
+                 static_cast<int>(info.backend), winW, winH, gridCols, gridRows,
+                 shardStart + 1u, shardStart + shardCount, cfg.expectedClients,
                  cfg.borderless ? 1 : 0);
     std::fflush(stderr);
 
@@ -367,8 +380,14 @@ int RunMain(int argc, char** argv) {
     uint64_t framesSinceTitle = 0;
 
     while (running) {
+        if (!isPrimaryShard && ctrl->shutdownRequested.load(std::memory_order_acquire) != 0u) {
+            running = false;
+            break;
+        }
         const auto loopStart = std::chrono::steady_clock::now();
-        ctrl->compositorAliveMs.store(static_cast<uint32_t>(SharedGpuCompositor::NowMs()), std::memory_order_release);
+        if (isPrimaryShard) {
+            ctrl->compositorAliveMs.store(static_cast<uint32_t>(SharedGpuCompositor::NowMs()), std::memory_order_release);
+        }
 
         // 1. Poll SDL / Aurora events
         const AuroraEvent* events = aurora_update();
@@ -405,8 +424,9 @@ int RunMain(int argc, char** argv) {
                             const uint32_t row = std::min<uint32_t>(
                                 gridRows - 1u,
                                 static_cast<uint32_t>(std::max(0.0f, sdl.button.y) * gridRows / logicalH));
-                            const uint32_t clickedSlot = row * gridCols + col;
-                            if (clickedSlot < SharedGpuCompositor::kMaxSlots) {
+                            const uint32_t clickedLocal = row * gridCols + col;
+                            const uint32_t clickedSlot = shardStart + clickedLocal;
+                            if (clickedLocal < shardCount && clickedSlot < SharedGpuCompositor::kMaxSlots) {
                                 ctrl->focusedSlot.store(clickedSlot, std::memory_order_release);
                             }
                         }
@@ -428,28 +448,33 @@ int RunMain(int argc, char** argv) {
             break;
         }
 
-        // 2. Discover active slots and update dynamic grid layout
+        // 2. Discover active slots (within this shard's range) and update dynamic grid layout
         const uint64_t mask0 = ctrl->activeMask[0].load(std::memory_order_acquire);
         const uint64_t mask1 = ctrl->activeMask[1].load(std::memory_order_acquire);
-        uint32_t highestActiveSlot = 0;
+        uint32_t highestActiveLocal = 0;
         uint32_t activeCount = 0;
-        for (uint32_t s = 0; s < SharedGpuCompositor::kMaxSlots; ++s) {
+        for (uint32_t localIdx = 0; localIdx < shardCount; ++localIdx) {
+            const uint32_t s = shardStart + localIdx;
             const uint64_t word = (s < 64u) ? mask0 : mask1;
             if ((word & (uint64_t{1} << (s % 64u))) != 0u) {
                 ++activeCount;
-                highestActiveSlot = s + 1u;
+                highestActiveLocal = localIdx + 1u;
             }
         }
-        const uint32_t layoutCount = std::max<uint32_t>({1u, cfg.expectedClients, highestActiveSlot});
+        const uint32_t layoutCount = isSharded
+            ? shardCount
+            : std::max<uint32_t>({1u, cfg.expectedClients, highestActiveLocal});
         uint32_t newCols = gridCols, newRows = gridRows;
         ComputeDynamicGrid(layoutCount, winW, winH, cfg.gridCols, cfg.gridRows, newCols, newRows);
         if (newCols != gridCols || newRows != gridRows) {
             gridCols = newCols;
             gridRows = newRows;
-            ctrl->gridCols.store(gridCols, std::memory_order_release);
-            ctrl->gridRows.store(gridRows, std::memory_order_release);
-            ctrl->tileWidth.store(std::max<uint32_t>(1u, winW / gridCols), std::memory_order_release);
-            ctrl->tileHeight.store(std::max<uint32_t>(1u, winH / gridRows), std::memory_order_release);
+            if (isPrimaryShard) {
+                ctrl->gridCols.store(gridCols, std::memory_order_release);
+                ctrl->gridRows.store(gridRows, std::memory_order_release);
+                ctrl->tileWidth.store(std::max<uint32_t>(1u, winW / gridCols), std::memory_order_release);
+                ctrl->tileHeight.store(std::max<uint32_t>(1u, winH / gridRows), std::memory_order_release);
+            }
             aurora_compositor_clear_canvas();
         }
 
@@ -457,15 +482,16 @@ int RunMain(int argc, char** argv) {
         // Intermediate skipped frames are replayed in CPU-only state mode so GXState
         // (projections, viewports, vertex formats, textures, TEV) never desyncs.
         const auto tRenderStart = std::chrono::steady_clock::now();
-        const uint32_t slotLimit = std::min<uint32_t>(layoutCount, SharedGpuCompositor::kMaxSlots);
+        const uint32_t slotLimit = std::min<uint32_t>(layoutCount, shardCount);
         uint32_t slotsRenderedThisTick = 0;
-        const auto renderBudgetEnd = tRenderStart + std::chrono::milliseconds(14);
+        const auto renderBudgetEnd = tRenderStart + std::chrono::milliseconds(15);
         for (uint32_t iter = 0; iter < slotLimit; ++iter) {
             if (slotsRenderedThisTick > 0 && std::chrono::steady_clock::now() >= renderBudgetEnd) {
                 break;
             }
-            const uint32_t s = nextSlotCursor % slotLimit;
-            nextSlotCursor = (s + 1u) % slotLimit;
+            const uint32_t localIdx = nextSlotCursor % slotLimit;
+            nextSlotCursor = (localIdx + 1u) % slotLimit;
+            const uint32_t s = shardStart + localIdx;
             const uint64_t word = (s < 64u) ? mask0 : mask1;
             if ((word & (uint64_t{1} << (s % 64u))) == 0u && !slots[s].arena) {
                 continue;
@@ -547,8 +573,8 @@ int RunMain(int argc, char** argv) {
             }
 
             if (haveValidFrame && latestHdr.fifoBytes > 0) {
-                const uint32_t col = s % gridCols;
-                const uint32_t row = s / gridCols;
+                const uint32_t col = localIdx % gridCols;
+                const uint32_t row = localIdx / gridCols;
                 const uint32_t tileX = (col * winW) / gridCols;
                 const uint32_t tileY = (row * winH) / gridRows;
                 const uint32_t tileX2 = ((col + 1u) * winW) / gridCols;
@@ -615,12 +641,10 @@ int RunMain(int argc, char** argv) {
             sumPresentMs = 0.0;
         }
 
-        // If vsync is off or no slots rendered, cap idle loop to ~60 Hz so we don't burn a CPU core
+        // When idle, yield briefly (1ms) instead of sleeping a full 16ms frame so
+        // fast compositor shards never miss newly submitted client frames.
         if (slotsRenderedThisTick == 0) {
-            const auto elapsed = std::chrono::steady_clock::now() - loopStart;
-            if (elapsed < std::chrono::milliseconds(16)) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(16) - elapsed);
-            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }
 

@@ -36,12 +36,48 @@ static int32_t WriteNandDataDir(uint32_t outPathPtr) {
     return NAND_RESULT_OK;
 }
 
+std::vector<uint8_t> g_memRflDb;
+std::mutex g_memRflDbMutex;
+static bool g_memRflDbLoaded = false;
+
+bool IsLocalLanRflDbPath(const char* path) {
+    return LanRuntime::Settings().localOnly && path &&
+           std::strcmp(path, "/shared2/menu/FaceLib/RFL_DB.dat") == 0;
+}
+
+bool EnsureMemRflDbLoaded(const std::filesystem::path& hostPath, bool allowCreate) {
+    std::lock_guard<std::mutex> lock(g_memRflDbMutex);
+    if (g_memRflDbLoaded) {
+        return true;
+    }
+    FILE* f = NandFopen(hostPath, "rb");
+    if (!f) {
+        if (!allowCreate) {
+            return false;
+        }
+        g_memRflDb.clear();
+        g_memRflDbLoaded = true;
+        return true;
+    }
+    std::fseek(f, 0, SEEK_END);
+    const long sz = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    g_memRflDb.resize(sz > 0 ? static_cast<size_t>(sz) : 0u);
+    if (sz > 0) {
+        const size_t got = std::fread(g_memRflDb.data(), 1, g_memRflDb.size(), f);
+        g_memRflDb.resize(got);
+    }
+    std::fclose(f);
+    g_memRflDbLoaded = true;
+    return true;
+}
+
 // fileInfoPtr -> fd -> live handle. Logs and returns null when the guest hands
 // us a descriptor that was never opened (or was already closed).
 static FileHandle* ResolveNandFileHandle(const char* who, uint32_t fileInfoPtr) {
     const int32_t fd = static_cast<int32_t>(Memory::Read32(fileInfoPtr));
     FileHandle* handle = GetHandle(fd);
-    if (!handle || !handle->file) {
+    if (!handle || (!handle->file && !handle->isMemRflDb)) {
         LogNandError(who, "invalid fd=%d", fd);
         return nullptr;
     }
@@ -126,6 +162,24 @@ extern "C" int32_t NANDOpen_HLE(uint32_t pathPtr, uint32_t fileInfoPtr, uint32_t
     }
 
     const std::filesystem::path hostPath = TranslateNandPath(path);
+
+    if (IsLocalLanRflDbPath(path)) {
+        if (!EnsureMemRflDbLoaded(hostPath, mode >= 2)) {
+            return NAND_RESULT_NOEXISTS;
+        }
+        const int32_t fd = AllocateFd(hostPath, nullptr, static_cast<int32_t>(mode));
+        {
+            std::lock_guard<std::mutex> lock(g_fdMutex);
+            auto it = g_fileHandles.find(fd);
+            if (it != g_fileHandles.end()) {
+                it->second.isMemRflDb = true;
+                it->second.memPos = 0;
+            }
+        }
+        Memory::Write32(fileInfoPtr, static_cast<uint32_t>(fd));
+        Memory::Write8(fileInfoPtr + 0x8a, NAND_OPEN_FLAG_OPEN);
+        return NAND_RESULT_OK;
+    }
 
     if (const auto result = NandCheckSystemSaveRead("NANDOpen", hostPath, mode))
         return *result;
@@ -253,6 +307,17 @@ extern "C" int32_t NANDRead_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, uint32
         return NAND_RESULT_INVALID;
     }
 
+    if (handle->isMemRflDb) {
+        std::lock_guard<std::mutex> lock(g_memRflDbMutex);
+        const size_t avail = (handle->memPos < g_memRflDb.size()) ? (g_memRflDb.size() - handle->memPos) : 0u;
+        const size_t toRead = std::min<size_t>(length, avail);
+        if (toRead > 0) {
+            std::memcpy(buffer, g_memRflDb.data() + handle->memPos, toRead);
+            handle->memPos += toRead;
+        }
+        return static_cast<int32_t>(toRead);
+    }
+
     size_t bytesRead = std::fread(buffer, 1, length, handle->file);
     return static_cast<int32_t>(bytesRead);
 }
@@ -273,6 +338,19 @@ extern "C" int32_t NANDWrite_HLE(uint32_t fileInfoPtr, uint32_t bufferPtr, uint3
         return NAND_RESULT_INVALID;
     }
 
+    if (handle->isMemRflDb) {
+        std::lock_guard<std::mutex> lock(g_memRflDbMutex);
+        const size_t endPos = handle->memPos + length;
+        if (endPos > g_memRflDb.size()) {
+            g_memRflDb.resize(endPos, 0);
+        }
+        if (length > 0) {
+            std::memcpy(g_memRflDb.data() + handle->memPos, buffer, length);
+            handle->memPos = endPos;
+        }
+        return static_cast<int32_t>(length);
+    }
+
     size_t bytesWritten = std::fwrite(buffer, 1, length, handle->file);
     std::fflush(handle->file);
     return static_cast<int32_t>(bytesWritten);
@@ -287,6 +365,19 @@ extern "C" int32_t NANDSeek_HLE(uint32_t fileInfoPtr, int32_t offset, int32_t wh
     FileHandle* handle = ResolveNandFileHandle("NANDSeek", fileInfoPtr);
     if (!handle) {
         return NAND_RESULT_INVALID;
+    }
+
+    if (handle->isMemRflDb) {
+        std::lock_guard<std::mutex> lock(g_memRflDbMutex);
+        int64_t base = 0;
+        if (whence == 0) base = 0;
+        else if (whence == 1) base = static_cast<int64_t>(handle->memPos);
+        else if (whence == 2) base = static_cast<int64_t>(g_memRflDb.size());
+        else return NAND_RESULT_INVALID;
+        const int64_t next = base + offset;
+        if (next < 0) return NAND_RESULT_UNKNOWN;
+        handle->memPos = static_cast<size_t>(next);
+        return static_cast<int32_t>(handle->memPos);
     }
 
     if (std::fseek(handle->file, offset, NandSeekOrigin(whence)) != 0) {
@@ -305,6 +396,12 @@ extern "C" int32_t NANDGetLength_HLE(uint32_t fileInfoPtr, uint32_t outLengthPtr
     FileHandle* handle = ResolveNandFileHandle("NANDGetLength", fileInfoPtr);
     if (!handle) {
         return NAND_RESULT_INVALID;
+    }
+
+    if (handle->isMemRflDb) {
+        std::lock_guard<std::mutex> lock(g_memRflDbMutex);
+        Memory::Write32(outLengthPtr, static_cast<uint32_t>(g_memRflDb.size()));
+        return NAND_RESULT_OK;
     }
 
     const NandFileExtent extent = NandProbeFileExtent(handle->file);

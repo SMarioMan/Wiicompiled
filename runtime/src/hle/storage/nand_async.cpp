@@ -333,6 +333,8 @@ int32_t CommitAndCloseFd(const char* who, int32_t fd, bool missingFdIsError) {
     FILE* file = nullptr;
     int32_t mode = 0;
 
+    bool isMemRflDb = false;
+
     {
         std::lock_guard<std::mutex> lock(g_fdMutex);
         auto it = g_fileHandles.find(fd);
@@ -347,7 +349,12 @@ int32_t CommitAndCloseFd(const char* who, int32_t fd, bool missingFdIsError) {
         commitPath = it->second.safeCommitPath;
         file = it->second.file;
         mode = it->second.mode;
+        isMemRflDb = it->second.isMemRflDb;
         g_fileHandles.erase(it);
+    }
+
+    if (isMemRflDb) {
+        return NAND_RESULT_OK;
     }
 
     const bool needsCommit = !commitPath.empty();
@@ -407,6 +414,24 @@ extern "C" int32_t NANDSafeOpen_HLE(uint32_t pathPtr, uint32_t fileInfoPtr, uint
     // accType is recorded in the guest struct before anything else, exactly as the
     // library does, so a caller inspecting NANDFileInfo sees the same layout.
     Memory::Write8(fileInfoPtr + 0x88, static_cast<uint8_t>(mode));
+
+    if (IsLocalLanRflDbPath(path)) {
+        if (!EnsureMemRflDbLoaded(hostPath, false)) {
+            return NAND_RESULT_NOEXISTS;
+        }
+        const int32_t fd = AllocateFd(hostPath, nullptr, static_cast<int32_t>(mode));
+        {
+            std::lock_guard<std::mutex> lock(g_fdMutex);
+            auto it = g_fileHandles.find(fd);
+            if (it != g_fileHandles.end()) {
+                it->second.isMemRflDb = true;
+                it->second.memPos = 0;
+            }
+        }
+        Memory::Write32(fileInfoPtr, static_cast<uint32_t>(fd));
+        Memory::Write8(fileInfoPtr + 0x8a, NAND_OPEN_FLAG_SAFE_OPEN);
+        return NAND_RESULT_OK;
+    }
 
     if (mode == 1) {
         // Read-only safe open reads the original in place; the library builds no scratch

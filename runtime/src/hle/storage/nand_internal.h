@@ -12,6 +12,7 @@
 #include "nand_save_probe.h"
 #include "hle/bluetooth_hle.h"
 #include "hle/net/network.h"
+#include "lan_runtime.h"
 #include "recomp_mod_loader.h"
 #include "runtime_config.h"
 #include "runtime_product.h"
@@ -77,7 +78,16 @@ struct FileHandle {
     // sibling scratch file the guest is writing into, and this is the original file it
     // atomically replaces on NANDSafeClose.
     std::filesystem::path safeCommitPath;
+    // In --lan-local multi-instance mode, RFL_DB.dat is kept in RAM so 128 peers
+    // receiving Miis over LAN don't continuously rewrite+fsync 128 KB to disk.
+    bool isMemRflDb = false;
+    size_t memPos = 0;
 };
+
+bool IsLocalLanRflDbPath(const char* path);
+bool EnsureMemRflDbLoaded(const std::filesystem::path& hostPath, bool allowCreate);
+extern std::vector<uint8_t> g_memRflDb;
+extern std::mutex g_memRflDbMutex;
 
 extern std::map<int32_t, FileHandle> g_fileHandles;
 extern std::mutex g_fdMutex;

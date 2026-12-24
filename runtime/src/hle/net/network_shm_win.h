@@ -14,9 +14,9 @@ namespace NetworkHle::ShmLan {
 
 constexpr uint32_t kMaxNodes = 128;
 constexpr uint32_t kMcastChannels = 2;
-constexpr uint32_t kMcastSlots = 64;
-constexpr uint32_t kUnicastBuckets = 2;
-constexpr uint32_t kUnicastSlots = 128;
+constexpr uint32_t kMcastSlots = 128;
+constexpr uint32_t kStatusUnicastSlots = 512;
+constexpr uint32_t kDataUnicastSlots = 16;
 constexpr uint32_t kMaxPayload = 1512;
 
 constexpr uint32_t kMcastGroupDiscovery = 0xEFFF4D4Bu; // 239.255.77.75
@@ -38,21 +38,31 @@ struct alignas(64) McastSenderRing {
     ShmPacketSlot slots[kMcastSlots];
 };
 
-struct alignas(64) UnicastMailbox {
+struct alignas(64) StatusUnicastMailbox {
     std::atomic<uint64_t> writeHead;
     uint8_t pad[56];
-    ShmPacketSlot slots[kUnicastSlots];
+    ShmPacketSlot slots[kStatusUnicastSlots];
+};
+
+struct alignas(64) DataUnicastRing {
+    ShmPacketSlot slots[kDataUnicastSlots];
 };
 
 struct ShmArena {
     uint32_t magic;
     uint32_t version;
-    // Compact directory (2 KB total) so TryRecvFrom/HasReadable never stride
-    // across 12.25 MB of 96 KB sender rings on empty scans.
+    // Compact directories so TryRecvFrom/HasReadable never stride across large
+    // sender rings on empty scans.
     alignas(64) std::atomic<uint64_t> mcastActiveMask[kMcastChannels][2];
     alignas(64) std::atomic<uint64_t> mcastWriteHead[kMcastChannels][kMaxNodes];
+    alignas(64) std::atomic<uint64_t> dataUnicastActiveMask[kMaxNodes][2];
+    alignas(64) std::atomic<uint64_t> dataUnicastWriteHead[kMaxNodes][kMaxNodes];
     McastSenderRing mcast[kMcastChannels][kMaxNodes];
-    UnicastMailbox unicast[kMaxNodes][kUnicastBuckets];
+    StatusUnicastMailbox statusUnicast[kMaxNodes];
+    // Per-(receiver, sender) SPSC rings for high-rate port 27910 data traffic:
+    // zero atomic contention, zero head-of-line blocking, and guaranteed
+    // per-client fairness when 127 clients burst into Host (slot 0).
+    DataUnicastRing dataUnicast[kMaxNodes][kMaxNodes];
 };
 
 inline bool IsEnabled() noexcept {
@@ -94,7 +104,7 @@ inline ShmArena* GetArena() noexcept {
         HANDLE mapping = CreateFileMappingW(
             INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
             static_cast<DWORD>(sz >> 32), static_cast<DWORD>(sz & 0xFFFFFFFFu),
-            L"Local\\MKW_LAN_SHM_V2");
+            L"Local\\MKW_LAN_SHM_V3");
         if (!mapping) return nullptr;
         void* view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(ShmArena));
         if (!view) {
@@ -103,7 +113,7 @@ inline ShmArena* GetArena() noexcept {
         }
         auto* arena = static_cast<ShmArena*>(view);
         arena->magic = 0x4D4B5348u; // 'MKSH'
-        arena->version = 1;
+        arena->version = 3;
         return arena;
     }();
     return s_arena;
@@ -126,8 +136,14 @@ inline void OnBind(WiiSocket& s, const sockaddr_in& addr) noexcept {
     }
     const int slot = UnicastSlotForIp(s.shmBoundIp);
     const int bucket = UnicastBucketForPort(s.shmBoundPort);
-    if (slot >= 0 && bucket >= 0) {
-        s.shmUnicastReadSeq = arena->unicast[slot][bucket].writeHead.load(std::memory_order_acquire);
+    if (slot >= 0 && bucket == 0) {
+        s.shmUnicastReadSeq = arena->statusUnicast[slot].writeHead.load(std::memory_order_acquire);
+        s.shmInitialized = true;
+    } else if (slot >= 0 && bucket == 1) {
+        s.shmDataUnicastScanCursor = 0;
+        for (uint32_t i = 0; i < kMaxNodes; ++i) {
+            s.shmDataUnicastReadSeq[i] = arena->dataUnicastWriteHead[slot][i].load(std::memory_order_acquire);
+        }
         s.shmInitialized = true;
     }
 }
@@ -191,16 +207,36 @@ inline int32_t TrySendTo(WiiSocket& s, const uint8_t* data, uint32_t size, const
 
     const int dstSlot = UnicastSlotForIp(dstIp);
     const int bucket = UnicastBucketForPort(dstPort);
-    if (dstSlot >= 0 && bucket >= 0) {
-        UnicastMailbox& mb = arena->unicast[dstSlot][bucket];
+    if (dstSlot >= 0 && bucket == 0) {
+        StatusUnicastMailbox& mb = arena->statusUnicast[dstSlot];
         const uint64_t seq = mb.writeHead.fetch_add(1, std::memory_order_acq_rel);
-        ShmPacketSlot& slot = mb.slots[seq & (kUnicastSlots - 1)];
+        ShmPacketSlot& slot = mb.slots[seq & (kStatusUnicastSlots - 1)];
         slot.srcIp = srcIp;
         slot.srcPort = srcPort;
         slot.dstPort = dstPort;
         slot.len = static_cast<uint16_t>(size);
         if (size > 0) std::memcpy(slot.data, data, size);
         slot.seq.store(seq + 1, std::memory_order_release);
+        return static_cast<int32_t>(size);
+    }
+    if (dstSlot >= 0 && bucket == 1) {
+        const uint32_t mySlot = LocalSlotIndex();
+        DataUnicastRing& ring = arena->dataUnicast[dstSlot][mySlot];
+        const uint64_t seq = arena->dataUnicastWriteHead[dstSlot][mySlot].load(std::memory_order_relaxed);
+        ShmPacketSlot& slot = ring.slots[seq & (kDataUnicastSlots - 1)];
+        slot.seq.store(0, std::memory_order_release); // mark in-progress
+        slot.srcIp = srcIp;
+        slot.srcPort = srcPort;
+        slot.dstPort = dstPort;
+        slot.len = static_cast<uint16_t>(size);
+        if (size > 0) std::memcpy(slot.data, data, size);
+        slot.seq.store(seq + 1, std::memory_order_release);
+        arena->dataUnicastWriteHead[dstSlot][mySlot].store(seq + 1, std::memory_order_release);
+        const uint64_t bit = 1ull << (mySlot & 63u);
+        auto& maskWord = arena->dataUnicastActiveMask[dstSlot][mySlot >> 6];
+        if ((maskWord.load(std::memory_order_relaxed) & bit) == 0) {
+            maskWord.fetch_or(bit, std::memory_order_release);
+        }
         return static_cast<int32_t>(size);
     }
 
@@ -266,20 +302,78 @@ inline int32_t TryRecvFrom(WiiSocket& s, char* outData, uint32_t outCap, sockadd
 
     const int mySlot = UnicastSlotForIp(s.shmBoundIp);
     const int bucket = UnicastBucketForPort(s.shmBoundPort);
-    if (mySlot >= 0 && bucket >= 0) {
-        UnicastMailbox& mb = arena->unicast[mySlot][bucket];
-        for (uint32_t attempts = 0; attempts < 16; ++attempts) {
+    if (mySlot >= 0 && bucket == 1) {
+        const uint64_t mask0 = arena->dataUnicastActiveMask[mySlot][0].load(std::memory_order_acquire);
+        const uint64_t mask1 = arena->dataUnicastActiveMask[mySlot][1].load(std::memory_order_acquire);
+        if ((mask0 | mask1) == 0) {
+            return -SO_EAGAIN;
+        }
+        const uint32_t start = s.shmDataUnicastScanCursor;
+        const auto* heads = arena->dataUnicastWriteHead[mySlot];
+        for (uint32_t step = 0; step < kMaxNodes; ++step) {
+            const uint32_t idx = (start + step) & (kMaxNodes - 1);
+            const uint64_t mask = (idx < 64) ? mask0 : mask1;
+            if ((mask & (1ull << (idx & 63u))) == 0) continue;
+            const uint64_t head = heads[idx].load(std::memory_order_acquire);
+            uint64_t cur = s.shmDataUnicastReadSeq[idx];
+            if (cur >= head) continue;
+            if (head - cur >= kDataUnicastSlots) {
+                cur = head - (kDataUnicastSlots / 2);
+            }
+            const DataUnicastRing& ring = arena->dataUnicast[mySlot][idx];
+            const ShmPacketSlot& slot = ring.slots[cur & (kDataUnicastSlots - 1)];
+            const uint64_t seq1 = slot.seq.load(std::memory_order_acquire);
+            if (seq1 != cur + 1) {
+                s.shmDataUnicastReadSeq[idx] = head;
+                continue;
+            }
+            const uint16_t len = slot.len;
+            const uint32_t srcIp = slot.srcIp;
+            const uint16_t srcPort = slot.srcPort;
+            const uint32_t copyLen = std::min<uint32_t>(len, outCap);
+            if (copyLen > 0) std::memcpy(outData, slot.data, copyLen);
+            const uint64_t seq2 = slot.seq.load(std::memory_order_acquire);
+            if (seq2 != seq1) {
+                s.shmDataUnicastReadSeq[idx] = heads[idx].load(std::memory_order_acquire);
+                continue;
+            }
+            s.shmDataUnicastReadSeq[idx] = cur + 1;
+            s.shmDataUnicastScanCursor = static_cast<uint8_t>((idx + 1) & (kMaxNodes - 1));
+            if (outFrom) {
+                std::memset(outFrom, 0, sizeof(*outFrom));
+                outFrom->sin_family = AF_INET;
+                outFrom->sin_addr.s_addr = htonl(srcIp);
+                outFrom->sin_port = htons(srcPort);
+            }
+            return static_cast<int32_t>(copyLen);
+        }
+        return -SO_EAGAIN;
+    }
+
+    if (mySlot >= 0 && bucket == 0) {
+        StatusUnicastMailbox& mb = arena->statusUnicast[mySlot];
+        for (uint32_t attempts = 0; attempts < 64; ++attempts) {
             const uint64_t head = mb.writeHead.load(std::memory_order_acquire);
             uint64_t cur = s.shmUnicastReadSeq;
             if (cur >= head) break;
-            if (head - cur >= kUnicastSlots) {
-                cur = head - (kUnicastSlots / 2);
+            if (head - cur >= kStatusUnicastSlots) {
+                cur = head - (kStatusUnicastSlots / 2);
                 s.shmUnicastReadSeq = cur;
             }
-            const ShmPacketSlot& slot = mb.slots[cur & (kUnicastSlots - 1)];
+            const ShmPacketSlot& slot = mb.slots[cur & (kStatusUnicastSlots - 1)];
             const uint64_t pub = slot.seq.load(std::memory_order_acquire);
+            if (pub > cur + 1) {
+                // Slot was overwritten by a wrap; recover to latest head.
+                s.shmUnicastReadSeq = head;
+                continue;
+            }
             if (pub != cur + 1) {
-                // Writer in progress on this ticket; retry next tick.
+                // Writer in progress on this ticket; if ring is nearly full,
+                // skip the stalled ticket instead of dropping half the ring.
+                if (head - cur >= kStatusUnicastSlots - 32) {
+                    s.shmUnicastReadSeq = cur + 1;
+                    continue;
+                }
                 break;
             }
             const uint16_t dstPort = slot.dstPort;
@@ -342,8 +436,30 @@ inline bool HasReadable(const WiiSocket& s) noexcept {
     }
     const int mySlot = UnicastSlotForIp(s.shmBoundIp);
     const int bucket = UnicastBucketForPort(s.shmBoundPort);
-    if (mySlot >= 0 && bucket >= 0) {
-        return arena->unicast[mySlot][bucket].writeHead.load(std::memory_order_acquire) > s.shmUnicastReadSeq;
+    if (mySlot >= 0 && bucket == 1) {
+        const uint64_t mask0 = arena->dataUnicastActiveMask[mySlot][0].load(std::memory_order_acquire);
+        const uint64_t mask1 = arena->dataUnicastActiveMask[mySlot][1].load(std::memory_order_acquire);
+        const auto* heads = arena->dataUnicastWriteHead[mySlot];
+        uint64_t m = mask0;
+        while (m != 0) {
+            const uint32_t idx = static_cast<uint32_t>(__builtin_ctzll(m));
+            m &= (m - 1);
+            if (heads[idx].load(std::memory_order_acquire) > s.shmDataUnicastReadSeq[idx]) {
+                return true;
+            }
+        }
+        m = mask1;
+        while (m != 0) {
+            const uint32_t idx = 64u + static_cast<uint32_t>(__builtin_ctzll(m));
+            m &= (m - 1);
+            if (heads[idx].load(std::memory_order_acquire) > s.shmDataUnicastReadSeq[idx]) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if (mySlot >= 0 && bucket == 0) {
+        return arena->statusUnicast[mySlot].writeHead.load(std::memory_order_acquire) > s.shmUnicastReadSeq;
     }
     return false;
 }

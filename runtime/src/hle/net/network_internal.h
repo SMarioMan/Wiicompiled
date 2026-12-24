@@ -145,9 +145,11 @@ struct WiiSocket {
     uint16_t shmBoundPort = 0;
     int8_t shmMcastChannel = -1;
     uint8_t shmMcastScanCursor = 0;
+    uint8_t shmDataUnicastScanCursor = 0;
     bool shmInitialized = false;
     uint64_t shmUnicastReadSeq = 0;
     uint64_t shmMcastReadSeq[128]{};
+    uint64_t shmDataUnicastReadSeq[128]{};
 #endif
 };
 

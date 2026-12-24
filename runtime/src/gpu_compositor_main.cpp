@@ -258,6 +258,9 @@ int RunMain(int argc, char** argv) {
         return 1;
     }
     ctrl->compositorPid.store(GetCurrentProcessId(), std::memory_order_release);
+    // Keep the single Shared GPU Compositor above Normal so 128 CPU-bound game
+    // clients cannot preempt it for hundreds of milliseconds per frame.
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     ctrl->shutdownRequested.store(0u, std::memory_order_release);
     ctrl->expectedClients.store(cfg.expectedClients, std::memory_order_release);
     ctrl->focusedSlot.store(0u, std::memory_order_release);
@@ -288,7 +291,9 @@ int RunMain(int argc, char** argv) {
         auroraConfig.desiredBackend = BACKEND_VULKAN;
     }
     auroraConfig.msaa = 1;
-    auroraConfig.vsync = RuntimeConfigFile::Vsync();
+    // Compositor manages its own frame pacing; VSync stalls Present() by up to
+    // 16ms whenever multi-tile rendering exceeds one refresh interval.
+    auroraConfig.vsync = false;
     const bool spanBorderless = cfg.borderless && (cfg.hasOrigin || cfg.windowWidth > 0 || cfg.windowHeight > 0);
     auroraConfig.startFullscreen = cfg.borderless && !spanBorderless;
     auroraConfig.allowJoystickBackgroundEvents = false;
@@ -353,6 +358,8 @@ int RunMain(int argc, char** argv) {
     uint64_t totalSlotsRendered = 0;
     uint64_t totalStateReplayed = 0;
     double sumDrainMs = 0.0;
+    double sumReplayMs = 0.0;
+    double sumSlotMs = 0.0;
     double sumRenderMs = 0.0;
     double sumPresentMs = 0.0;
     uint32_t nextSlotCursor = 0;
@@ -484,6 +491,8 @@ int RunMain(int argc, char** argv) {
             bool haveValidFrame = false;
             SharedGpuCompositor::FrameHeader latestHdr{};
             uint64_t packetsConsumed = 0;
+            static std::vector<uint8_t> trailingStateBuf;
+            trailingStateBuf.clear();
             while (writeHead - readTail >= sizeof(SharedGpuCompositor::FrameHeader)) {
                 uint64_t cursor = readTail;
                 SharedGpuCompositor::FrameHeader hdr{};
@@ -501,9 +510,30 @@ int RunMain(int argc, char** argv) {
                 scratchBuf.resize(hdr.fifoBytes);
                 SharedGpuCompositor::ReadRingBytes(arena, cursor, scratchBuf.data(), hdr.fifoBytes);
                 readTail += packetSize;
+                if ((hdr.flags & SharedGpuCompositor::kFrameFlagStateOnly) != 0u) {
+                    if (hdr.fifoBytes > 0) {
+                        if (haveValidFrame) {
+                            // Keep latest full frame for rendering; replay trailing state right after it.
+                            trailingStateBuf.insert(trailingStateBuf.end(), scratchBuf.begin(), scratchBuf.end());
+                        } else {
+                            const auto tRep0 = std::chrono::steady_clock::now();
+                            aurora_compositor_replay_state_only(s, scratchBuf.data(), hdr.fifoBytes, &TranslateClientPtr);
+                            sumReplayMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tRep0).count();
+                            ++totalStateReplayed;
+                        }
+                    }
+                    ++packetsConsumed;
+                    continue;
+                }
                 if (haveValidFrame && latestHdr.fifoBytes > 0) {
                     // Replay superseded frame's GX state updates before replacing it with the newer frame.
+                    const auto tRep0 = std::chrono::steady_clock::now();
                     aurora_compositor_replay_state_only(s, fifoBuf.data(), latestHdr.fifoBytes, &TranslateClientPtr);
+                    if (!trailingStateBuf.empty()) {
+                        aurora_compositor_replay_state_only(s, trailingStateBuf.data(), static_cast<uint32_t>(trailingStateBuf.size()), &TranslateClientPtr);
+                        trailingStateBuf.clear();
+                    }
+                    sumReplayMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tRep0).count();
                     ++totalStateReplayed;
                 }
                 latestHdr = hdr;
@@ -526,10 +556,19 @@ int RunMain(int argc, char** argv) {
                 const uint32_t tileW = std::max<uint32_t>(1u, tileX2 - tileX);
                 const uint32_t tileH = std::max<uint32_t>(1u, tileY2 - tileY);
 
+                const auto tSlot0 = std::chrono::steady_clock::now();
                 if (aurora_compositor_render_slot(s, fifoBuf.data(), latestHdr.fifoBytes,
                                                   tileX, tileY, tileW, tileH, &TranslateClientPtr)) {
                     ++slotsRenderedThisTick;
                     ++totalSlotsRendered;
+                }
+                sumSlotMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tSlot0).count();
+                if (!trailingStateBuf.empty()) {
+                    const auto tRep0 = std::chrono::steady_clock::now();
+                    aurora_compositor_replay_state_only(s, trailingStateBuf.data(), static_cast<uint32_t>(trailingStateBuf.size()), &TranslateClientPtr);
+                    sumReplayMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tRep0).count();
+                    ++totalStateReplayed;
+                    trailingStateBuf.clear();
                 }
             }
             tl_activeSlot = nullptr;
@@ -548,23 +587,30 @@ int RunMain(int argc, char** argv) {
         const auto now = std::chrono::steady_clock::now();
         const auto titleElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastTitleUpdate).count();
         if (titleElapsedMs >= 1000 && win) {
+            static uint64_t prevSlotsRendered = 0;
+            const uint64_t deltaSlots = totalSlotsRendered - prevSlotsRendered;
+            prevSlotsRendered = totalSlotsRendered;
             const double fps = static_cast<double>(framesSinceTitle) * 1000.0 / static_cast<double>(titleElapsedMs);
-            char title[160]{};
+            const double slotsPerSec = static_cast<double>(deltaSlots) * 1000.0 / static_cast<double>(titleElapsedMs);
+            const double tileFps = activeCount > 0 ? (slotsPerSec / static_cast<double>(activeCount)) : 0.0;
+            char title[180]{};
             std::snprintf(title, sizeof(title),
-                          "WiiCompiled Shared GPU Compositor | %u/%u Active | Grid %ux%u | Focus: P%u | %.1f FPS (F11: Fullscreen)",
+                          "WiiCompiled Shared GPU Compositor | %u/%u Active | Grid %ux%u | Focus: P%u | %.1f FPS (%.1f tile FPS) (F11: Fullscreen)",
                           activeCount, layoutCount, gridCols, gridRows,
-                          ctrl->focusedSlot.load(std::memory_order_relaxed) + 1u, fps);
+                          ctrl->focusedSlot.load(std::memory_order_relaxed) + 1u, fps, tileFps);
             SDL_SetWindowTitle(win, title);
             const double denom = std::max<double>(1.0, static_cast<double>(framesSinceTitle));
-            std::fprintf(stderr, "[gpu-compositor] active=%u/%u grid=%ux%u slot_frames=%llu state_replayed=%llu fps=%.1f (drain=%.1fms render=%.1fms present=%.1fms)\n",
+            std::fprintf(stderr, "[gpu-compositor] active=%u/%u grid=%ux%u slot_frames=%llu (+%.0f/s, %.1f tile_fps) state_replayed=%llu fps=%.1f (replay=%.1fms slot=%.1fms render=%.1fms present=%.1fms)\n",
                          activeCount, layoutCount, gridCols, gridRows,
-                         static_cast<unsigned long long>(totalSlotsRendered),
+                         static_cast<unsigned long long>(totalSlotsRendered), slotsPerSec, tileFps,
                          static_cast<unsigned long long>(totalStateReplayed), fps,
-                         sumDrainMs / denom, sumRenderMs / denom, sumPresentMs / denom);
+                         sumReplayMs / denom, sumSlotMs / denom, sumRenderMs / denom, sumPresentMs / denom);
             std::fflush(stderr);
             lastTitleUpdate = now;
             framesSinceTitle = 0;
             sumDrainMs = 0.0;
+            sumReplayMs = 0.0;
+            sumSlotMs = 0.0;
             sumRenderMs = 0.0;
             sumPresentMs = 0.0;
         }

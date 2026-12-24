@@ -47,6 +47,7 @@ struct FrameHeader {
 constexpr uint32_t kFrameHeaderMagic = 0x46524D45u; // 'FRME'
 constexpr uint32_t kFrameFlagClearEfb = 1u << 0;
 constexpr uint32_t kFrameFlagHasCopyDisp = 1u << 1;
+constexpr uint32_t kFrameFlagStateOnly = 1u << 2;
 
 struct alignas(32) InputEvent {
     uint32_t targetSlot; // 0-based slot (0..127)
@@ -362,10 +363,12 @@ inline bool ApplyClientDebugKeyboard(uint16_t& buttons, int8_t& stickX, int8_t& 
 extern "C" {
 void aurora_ipc_client_take_fifo(const uint8_t** outData, uint32_t* outSize);
 void aurora_ipc_client_clear_fifo(void);
+void aurora_ipc_client_set_skip_draws(bool skip);
 }
 
 inline void FlushClientFrame() noexcept {
     if (!IsClient()) return;
+    static bool s_currentFrameStateOnly = false;
     const uint8_t* fifoData = nullptr;
     uint32_t fifoSize = 0;
     aurora_ipc_client_take_fifo(&fifoData, &fifoSize);
@@ -384,7 +387,7 @@ inline void FlushClientFrame() noexcept {
                     FrameHeader hdr{};
                     hdr.magic = kFrameHeaderMagic;
                     hdr.fifoBytes = fifoSize;
-                    hdr.flags = kFrameFlagHasCopyDisp;
+                    hdr.flags = s_currentFrameStateOnly ? kFrameFlagStateOnly : kFrameFlagHasCopyDisp;
                     hdr.frameSeq = ++s_frameSeq;
                     uint64_t pos = writePos;
                     WriteRingBytes(slot, pos, &hdr, sizeof(hdr));
@@ -397,6 +400,10 @@ inline void FlushClientFrame() noexcept {
                     slot->framesSubmitted.fetch_add(1, std::memory_order_release);
                 }
             }
+            const uint64_t sub = slot->framesSubmitted.load(std::memory_order_relaxed);
+            const uint64_t ren = slot->framesRendered.load(std::memory_order_acquire);
+            s_currentFrameStateOnly = (sub > ren) && ((sub - ren) >= 2u);
+            aurora_ipc_client_set_skip_draws(s_currentFrameStateOnly);
             slot->lastHeartbeatMs.store(NowMs(), std::memory_order_release);
         }
     }
